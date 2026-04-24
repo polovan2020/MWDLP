@@ -1,0 +1,12 @@
+__pycache__
+.egg-info
+checkpoint/
+evaluation/
+egs/
+predictions/
+*.pyc
+*.log
+log.*
+*.scp
+*.wav
+*.bak
