@@ -22,7 +22,7 @@
   "model_type": "MWDLP",
   "model_params": {
     "feat_channels": 80,
-    "feat_embedding_size": 320,
+    "feat_embedding_size": 80,
     "upsample_factor": 5,
     "repeat_factor": 48,
     "wav_embedding_size": 512,
@@ -36,10 +36,11 @@
     "use_weight_norm": true
   },
 
-  "optimizer_type": "Adam",
+  "optimizer_type": "AdamW",
   "optimizer_params": {
     "lr": 0.0001,
-    "eps": 1.0e-8
+    "eps": 1.0e-8,
+    "weight_decay": 1e-3
   },
   "grad_norm": 10,
 
@@ -51,6 +52,7 @@
 
   "lambda_loss_coarse": 1.0,
   "lambda_loss_fine": 1.0,
+  "lambda_loss_L1": 1e-3,
 
   "sparsity_train_steps": {
     "start_steps": 600000,

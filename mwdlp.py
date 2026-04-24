@@ -28,7 +28,7 @@ class DualFC(nn.Module):
         self.fc3 = nn.Linear(num_logit, num_logit)
         
         nn.init.xavier_normal_(self.fc1.weight, gain=nn.init.calculate_gain("tanh"))
-        nn.init.xavier_normal_(self.fc2.weight, gain=nn.init.calculate_gain("tanh"))
+        nn.init.xavier_normal_(self.fc2.weight, gain=nn.init.calculate_gain("linear"))
         nn.init.xavier_normal_(self.fc3.weight, gain=nn.init.calculate_gain("sigmoid"))
         nn.init.constant_(self.fc1.bias, 0.0)
         nn.init.constant_(self.fc2.bias, 0.0)
@@ -37,7 +37,7 @@ class DualFC(nn.Module):
     def forward(self, x):
         B, T, _ = x.size()
         x = F.tanh(self.fc1(x))
-        lpc = F.tanh(self.fc2(x)).view(B, T, self.num_band, self.num_lpc) # (B, T, num_band, num_lpc)
+        lpc = self.fc2(x).view(B, T, self.num_band, self.num_lpc) # (B, T, num_band, num_lpc)
         logits = self.fc3(x.view(B, T, self.num_band, self.num_logit)) # (B, T, num_band, num_logit)
         return logits, lpc
 
@@ -211,8 +211,8 @@ class MWDLP(nn.Module):
         x_f_lpc = x_fine[:, :-1] # (B, T+K-1, M)
         
         feat = self.feat_conv(feat.transpose(1,2))
-        feat = F.glu(feat, dim=1)
-        feat = self.feat_embedding(feat.transpose(1,2))
+        feat = F.glu(feat.transpose(1,2), dim=-1)
+        feat = self.feat_embedding(feat)
         feat_embed = feat.view(B, -1, self.feat_embedding_size)
         feat_embed = torch.repeat_interleave(feat_embed, self.repeat_factor, dim=1) # (B, T'*H//M, C')
         assert feat_embed.size(1) == T - self.num_lpc, f"feat_embed.size = {feat_embed.size()}, T = {T}, num_lpc = {self.num_lpc}"
@@ -252,8 +252,9 @@ class MWDLP(nn.Module):
         logits_fine = torch.permute(logits_fine, (0, 3, 1, 2))
         loss_coarse = F.cross_entropy(logits_coarse, x_c_cur, reduction="mean")
         loss_fine = F.cross_entropy(logits_fine, x_f_cur, reduction="mean")
+        loss_L1 = (logits_coarse.abs() + logits_fine.abs()).mean()
         
-        return loss_coarse, loss_fine
+        return loss_coarse, loss_fine, loss_L1
     
     @torch.no_grad()
     def infer(self, feat):
@@ -264,8 +265,8 @@ class MWDLP(nn.Module):
             indices = torch.argmax(logits_gumbel, dim=dim)
             return indices
         
-        def softmax_sampling(logits, dim):
-            dist = torch.distributions.Categorical(F.softmax(logits, dim))
+        def softmax_sampling(logits, dim, temperature=1.0):
+            dist = torch.distributions.Categorical(F.softmax(logits/temperature, dim))
             indices = dist.sample()
             return indices
         
@@ -297,33 +298,37 @@ class MWDLP(nn.Module):
         
         # config vars
         Q, Qh, Qe = self.Q, self.Qh, self.wav_embedding_size
-        M = self.num_band
+        M, K = self.num_band, self.num_lpc
+        shift_band = self.shift_band # (M,)
+        shift_lpc = self.shift_lpc # (K,)
         
-        # feat: mel, (T', C)
-        if not isinstance(feat, torch.Tensor):
-            feat = torch.from_numpy(feat)
-        assert feat.shape[1] == self.feat_channels
-        feat = feat.unsqueeze(0)
+        # feat: mel, (B, T', C)
+        B = feat.size(0)
+        assert B == 1 and feat.size(2) == self.feat_channels
         
         # auxiliary network
         feat = self.feat_conv(feat.transpose(1,2))
-        feat = F.glu(feat, dim=1)
-        feat = self.feat_upsample(feat.transpose(1,2))
-        feat = self.layer_norm(feat.view(1, -1, self.feat_channels))
-        feat_embed = self.feat_embedding(feat) 
+        feat = F.glu(feat.transpose(1,2), dim=-1)
+        feat = self.feat_embedding(feat)
+        feat_embed = feat.view(B, -1, self.feat_embedding_size)
         feat_embed = torch.repeat_interleave(feat_embed, self.repeat_factor, dim=1) # (B=1, T'*H//M, C')
         T = feat_embed.size(1)
         
         # sampling network
         out_x_mb = torch.zeros(M, T, dtype=torch.float)
-        x_pre = encode_mulaw_torch(torch.zeros(1, M, dtype=torch.float), Q) 
-        x_c_pre, x_f_pre = (x_pre / Qh).long(), (x_pre % Qh).long()
-        x_c_pre_embed = self.coarse_wav_embedding(x_c_pre + self.shift_qh).reshape(1, -1) # (B=1, M*Qe)
-        x_f_pre_embed = self.fine_wav_embedding(x_f_pre + self.shift_qh).reshape(1, -1)   # (B=1, M*Qe)
+        x_pre = encode_mulaw_torch(torch.zeros(B, M, dtype=torch.float), Q).long()
+        x_c_pre, x_f_pre = x_pre // Qh, x_pre % Qh
+        x_c_pre_embed = self.coarse_wav_embedding(x_c_pre + shift_band).sum(dim=1) # (B, Qe)
+        x_f_pre_embed = self.fine_wav_embedding(x_f_pre + shift_band).sum(dim=1)   # (B, Qe)
+
+        x_c_lpc = torch.empty(M, K, dtype=torch.long).fill_(self.pad_value_coarse) # (M, K)
+        x_f_lpc = torch.empty(M, K, dtype=torch.long).fill_(self.pad_value_fine) # (M, K)
+        #x_c_lpc = x_c_lpc + shift_band.view(M, 1) # (M, K)
+        #x_f_lpc = x_f_lpc + shift_band.view(M, 1) # (M, K)
         
-        ha = torch.zeros(1, coarse_gru_a.weight_hh.shape[1], dtype=torch.float) # (B=1, hidden_size)
-        hb = torch.zeros(1, coarse_gru_b.weight_hh.shape[1], dtype=torch.float)
-        hc = torch.zeros(1, fine_gru_c.weight_hh.shape[1], dtype=torch.float)
+        ha = torch.zeros(B, coarse_gru_a.weight_hh.shape[1], dtype=torch.float) # (B, hidden_size)
+        hb = torch.zeros(B, coarse_gru_b.weight_hh.shape[1], dtype=torch.float)
+        hc = torch.zeros(B, fine_gru_c.weight_hh.shape[1], dtype=torch.float)
         
         for i in range(out_x_mb.shape[1]):
             input = torch.cat((feat_embed[:,i,:], x_c_pre_embed, x_f_pre_embed), dim=-1)
@@ -331,19 +336,31 @@ class MWDLP(nn.Module):
             input = torch.cat((feat_embed[:,i,:], ha), dim=-1)
             hb = coarse_gru_b(input, hb)
             input = hb.unsqueeze(1) # (B=1, T=1, C)
-            logits_x_c = self.coarse_dualfc(input).view(M, Qh) # (M, Qh)
-            x_c_cur = mix_sampling(logits_x_c, dim=-1, h=3) # (M,)
-            x_c_cur_embed = self.coarse_wav_embedding(x_c_cur + self.shift_qh).reshape(1, -1) # (B=1, M*Qe)
+            logits_coarse, lpc_coarse = self.coarse_dualfc(input) # (B, T, M, Qh) / (B, T, M, K)
+            logits_coarse, lpc_coarse = logits_coarse.view(M, Qh), lpc_coarse.view(M, K, 1) # (M, Qh) / (M, K, 1)
+            x_c_lpc_embed = self.coarse_lpc_embedding(x_c_lpc + shift_band.view(M, 1) + shift_lpc) # (M, K, Qh)
+            logits_coarse_delta = torch.sum(x_c_lpc_embed * lpc_coarse, dim=1) # (M, Qh)
+            #x_c_cur = mix_sampling(logits_coarse+logits_coarse_delta, dim=-1, h=3) # (M,)
+            x_c_cur = softmax_sampling(logits_coarse+logits_coarse_delta, dim=-1, temperature=0.7) # (M,)
+            x_c_cur_embed = self.coarse_wav_embedding(x_c_cur + shift_band).sum(dim=0).view(1, Qe) # (B=1, Qe)
             
             input = torch.cat((feat_embed[:,i,:], x_c_cur_embed, hb), dim=-1)
             hc = fine_gru_c(input, hc)
             input = hc.unsqueeze(1) # (B=1, T=1, C)
-            logits_x_f = self.fine_dualfc(input).view(M, Qh) # (M, Qh)
-            x_f_cur = mix_sampling(logits_x_f, dim=-1, h=2) # (M,)
-            x_f_cur_embed = self.fine_wav_embedding(x_f_cur + self.shift_qh).reshape(1, -1) # (B=1, M*Qe)
+            logits_fine, lpc_fine = self.fine_dualfc(input) # (B, T, M, Qh) / (B, T, M, K)
+            logits_fine, lpc_fine = logits_fine.view(M, Qh), lpc_fine.view(M, K, 1) # (M, Qh) / (M, K, 1)
+            x_f_lpc_embed = self.fine_lpc_embedding(x_f_lpc + shift_band.view(M, 1) + shift_lpc) # (M, K, Qh)
+            logits_fine_delta = torch.sum(x_f_lpc_embed * lpc_fine, dim=1) # (M, Qh)
+            #x_f_cur = mix_sampling(logits_fine+logits_fine_delta, dim=-1, h=2) # (M,)
+            x_f_cur = softmax_sampling(logits_fine+logits_fine_delta, dim=-1, temperature=0.7) # (M,)
+            x_f_cur_embed = self.fine_wav_embedding(x_f_cur + shift_band).sum(dim=0).view(1, Qe) # (B=1, Qe)
             
+            # shift x
             x_c_pre_embed, x_f_pre_embed = x_c_cur_embed, x_f_cur_embed
-            
+            x_c_lpc = torch.cat((x_c_lpc[:, 1:], x_c_cur.view(M, 1)), dim=1) # (M, K)
+            x_f_lpc = torch.cat((x_f_lpc[:, 1:], x_f_cur.view(M, 1)), dim=1) # (M, K)
+
+            # output x            
             x_cur = x_c_cur * Qh + x_f_cur
             x = decode_mulaw_torch(x_cur, Q)
             out_x_mb[:,i] = x

@@ -106,12 +106,15 @@ class Trainer(object):
         batch = [x.to(self.device) for x in batch]
                 
         # logits_c/logits_f: (B,T,M,Q)
-        loss_coarse, loss_fine = self.model(*batch, steps=self.steps, **self.config["sparsity_train_steps"])
+        loss_coarse, loss_fine, loss_L1 = self.model(*batch, steps=self.steps, **self.config["sparsity_train_steps"])
         
         # cross entropy loss
         self.total_train_loss["train/loss_coarse"] += loss_coarse.item()
         self.total_train_loss["train/loss_fine"] += loss_fine.item()
-        total_loss = self.config["lambda_loss_coarse"] * loss_coarse + self.config["lambda_loss_fine"] * loss_fine
+        self.total_train_loss["train/loss_L1"] += loss_L1.item()
+        total_loss = self.config["lambda_loss_coarse"] * loss_coarse + \
+            self.config["lambda_loss_fine"] * loss_fine + \
+            self.config["lambda_loss_L1"] * loss_L1
         
         self.total_train_loss["train/total_loss"] += total_loss.item()
 
@@ -167,12 +170,16 @@ class Trainer(object):
         batch = [x.to(self.device) for x in batch]
         
         # logits_c/logits_f: (B,T,M,Q)
-        loss_coarse, loss_fine = self.model(*batch, steps=self.steps, **self.config["sparsity_train_steps"])
+        loss_coarse, loss_fine, loss_L1 = self.model(*batch, steps=self.steps, **self.config["sparsity_train_steps"])
         
         # cross entropy loss
         self.total_eval_loss["eval/loss_coarse"] += loss_coarse.item()
         self.total_eval_loss["eval/loss_fine"] += loss_fine.item()
-        total_loss = self.config["lambda_loss_coarse"] * loss_coarse + self.config["lambda_loss_fine"] * loss_fine
+        self.total_eval_loss["eval/loss_L1"] += loss_L1.item()
+        
+        total_loss = self.config["lambda_loss_coarse"] * loss_coarse + \
+            self.config["lambda_loss_fine"] * loss_fine + \
+            self.config["lambda_loss_L1"] * loss_L1
         
         self.total_eval_loss["eval/total_loss"] += total_loss.item()
         
@@ -212,7 +219,7 @@ class Trainer(object):
     def _check_save_interval(self):
         if self.steps % self.config["save_interval_steps"] == 0:
             self.save_checkpoint(
-                os.path.join(self.config["outdir"], f"checkpoint-{self.steps}steps.pkl"))
+                os.path.join(self.config["outdir"], f"checkpoint-{self.steps:07d}steps.pkl"))
             logging.info(f"Successfully saved checkpoint @ {self.steps} steps.")
 
     def _check_eval_interval(self):
