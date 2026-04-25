@@ -376,6 +376,7 @@ def main():
     config["model_params"].update({
         "feat_channels": config["num_mel"],
         "feat_inspective": config["feat_inspective"],
+        "repeat_factor": config["hop_size"],
         "num_band": config["num_band"],
         "num_lpc": config["num_lpc"],
         "quantized_bit": config["quantized_bit"],

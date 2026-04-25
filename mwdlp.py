@@ -27,7 +27,7 @@ class DualFC(nn.Module):
         self.fc2 = nn.Linear(num_logit*num_band, num_lpc*num_band)
         self.fc3 = nn.Linear(num_logit, num_logit)
         
-        nn.init.xavier_normal_(self.fc1.weight, gain=nn.init.calculate_gain("tanh"))
+        nn.init.xavier_normal_(self.fc1.weight, gain=nn.init.calculate_gain("relu"))
         nn.init.xavier_normal_(self.fc2.weight, gain=nn.init.calculate_gain("linear"))
         nn.init.xavier_normal_(self.fc3.weight, gain=nn.init.calculate_gain("sigmoid"))
         nn.init.constant_(self.fc1.bias, 0.0)
@@ -36,7 +36,7 @@ class DualFC(nn.Module):
 
     def forward(self, x):
         B, T, _ = x.size()
-        x = F.tanh(self.fc1(x))
+        x = F.relu(self.fc1(x))
         lpc = self.fc2(x).view(B, T, self.num_band, self.num_lpc) # (B, T, num_band, num_lpc)
         logits = self.fc3(x.view(B, T, self.num_band, self.num_logit)) # (B, T, num_band, num_logit)
         return logits, lpc
@@ -71,8 +71,7 @@ class MWDLP(nn.Module):
         *,
         feat_channels : int = 80,
         feat_embedding_size : int = 80,
-        upsample_factor : int = 5,
-        repeat_factor : int = 48,
+        repeat_factor : int = 240,
         feat_inspective : dict = {
             "previous": 3,
             "current": 1,
@@ -93,13 +92,15 @@ class MWDLP(nn.Module):
         **kwargs,
     ):
         super().__init__()
-        assert (upsample_factor * repeat_factor) % num_band == 0, f"upsample_factor ({upsample_factor}) * repeat_factor ({repeat_factor}) must be divisible by num_band ({num_band})."
+        assert repeat_factor % num_band == 0, f" repeat_factor ({repeat_factor}) must be divisible by num_band ({num_band})."
         assert quantized_bit % 2 == 0, f"quantized_bit ({quantized_bit}) must be even."
         
         # auxiliary network
         kernel_size = sum(feat_inspective.values())
+        self.feat_in = nn.Linear(feat_channels, feat_channels)
         self.feat_conv = nn.Conv1d(feat_channels, feat_channels*2, kernel_size)
-        self.feat_embedding = nn.Linear(feat_channels, feat_embedding_size*upsample_factor)
+        self.feat_embedding = nn.Linear(feat_channels, feat_embedding_size)
+        self.layer_norm = nn.LayerNorm(feat_embedding_size)
         
         # sampling network
         self.Q, self.Qh = 2**quantized_bit, 2**(quantized_bit//2)
@@ -107,7 +108,7 @@ class MWDLP(nn.Module):
         self.coarse_wav_embedding = nn.Embedding(self.Qh*num_band, wav_embedding_size)
         self.fine_wav_embedding = nn.Embedding(self.Qh*num_band, wav_embedding_size)
         self.coarse_gru_a = nn.GRU(
-            feat_embedding_size + wav_embedding_size + wav_embedding_size,
+            feat_embedding_size + num_band*wav_embedding_size + num_band*wav_embedding_size,
             gru_hidden_sizes["coarse_a"],
             num_layers=1,
             batch_first=True,
@@ -119,7 +120,7 @@ class MWDLP(nn.Module):
             batch_first=True,
         )
         self.fine_gru_c = nn.GRU(
-            feat_embedding_size + wav_embedding_size + gru_hidden_sizes["coarse_b"],
+            feat_embedding_size + num_band*wav_embedding_size + gru_hidden_sizes["coarse_b"],
             gru_hidden_sizes["fine_c"],
             num_layers=1,
             batch_first=True,
@@ -145,7 +146,6 @@ class MWDLP(nn.Module):
         # recod configure vars.
         self.feat_channels = feat_channels
         self.feat_embedding_size = feat_embedding_size
-        self.upsample_factor = upsample_factor
         self.repeat_factor = repeat_factor // num_band
         self.feat_inspective = feat_inspective
         self.num_band = num_band
@@ -159,8 +159,10 @@ class MWDLP(nn.Module):
         self.pad_value_fine = x_zero % self.Qh
         
         # reset parameters
+        nn.init.xavier_normal_(self.feat_in.weight, gain=nn.init.calculate_gain("linear"))
         nn.init.xavier_normal_(self.feat_conv.weight, gain=nn.init.calculate_gain("sigmoid"))
         nn.init.xavier_normal_(self.feat_embedding.weight, gain=nn.init.calculate_gain("linear"))
+        nn.init.constant_(self.feat_in.bias, 0.0)
         nn.init.constant_(self.feat_conv.bias, 0.0)
         nn.init.constant_(self.feat_embedding.bias, 0.0)
         nn.init.constant_(self.coarse_lpc_embedding.weight, 0.0)
@@ -210,16 +212,22 @@ class MWDLP(nn.Module):
         x_c_lpc = x_coarse[:, :-1] # (B, T+K-1, M)
         x_f_lpc = x_fine[:, :-1] # (B, T+K-1, M)
         
-        feat = self.feat_conv(feat.transpose(1,2))
-        feat = F.glu(feat.transpose(1,2), dim=-1)
-        feat = self.feat_embedding(feat)
-        feat_embed = feat.view(B, -1, self.feat_embedding_size)
+        # auxiliary network
+        feat_in = self.feat_in(feat) # (B, T', C)
+        feat_conv = self.feat_conv(feat_in.transpose(1,2)).transpose(1,2)
+        fa, fb = torch.split(feat_conv, self.feat_channels, dim=-1)
+        fa = fa + feat_in[:, self.feat_inspective["previous"]:-self.feat_inspective["future"]]
+        feat_conv = fa * torch.sigmoid(fb)
+        feat_embed = self.feat_embedding(feat_conv) # (B, T', C')
+        feat_embed = self.layer_norm(feat_embed)
         feat_embed = torch.repeat_interleave(feat_embed, self.repeat_factor, dim=1) # (B, T'*H//M, C')
-        assert feat_embed.size(1) == T - self.num_lpc, f"feat_embed.size = {feat_embed.size()}, T = {T}, num_lpc = {self.num_lpc}"
+        T -= self.num_lpc
+        assert feat_embed.size(1) == T, f"feat_embed.size = {feat_embed.size()}, T = {T}, num_lpc = {self.num_lpc}"
         
-        x_c_pre_embed = self.coarse_wav_embedding(x_c_pre + self.shift_band).sum(dim=2) # (B, T, wav_embedding_size)
-        x_f_pre_embed = self.fine_wav_embedding(x_f_pre + self.shift_band).sum(dim=2) # (B, T, wav_embedding_size)
-        x_c_cur_embed = self.coarse_wav_embedding(x_c_cur + self.shift_band).sum(dim=2) # (B, T, wav_embedding_size)
+        # sampling network
+        x_c_pre_embed = self.coarse_wav_embedding(x_c_pre + self.shift_band).view(B, -1, self.num_band*self.wav_embedding_size) # (B, T, num_band*wav_embedding_size)
+        x_f_pre_embed = self.fine_wav_embedding(x_f_pre + self.shift_band).view(B, -1, self.num_band*self.wav_embedding_size) # (B, T, num_band*wav_embedding_size)
+        x_c_cur_embed = self.coarse_wav_embedding(x_c_cur + self.shift_band).view(B, -1, self.num_band*self.wav_embedding_size) # (B, T, num_band*wav_embedding_size)
         
         self.coarse_gru_a.flatten_parameters()
         self.coarse_gru_b.flatten_parameters()
@@ -307,24 +315,28 @@ class MWDLP(nn.Module):
         assert B == 1 and feat.size(2) == self.feat_channels
         
         # auxiliary network
-        feat = self.feat_conv(feat.transpose(1,2))
-        feat = F.glu(feat.transpose(1,2), dim=-1)
-        feat = self.feat_embedding(feat)
-        feat_embed = feat.view(B, -1, self.feat_embedding_size)
+        feat_in = self.feat_in(feat) # (B, T', C)
+        feat_conv = self.feat_conv(feat_in.transpose(1,2)).transpose(1,2)
+        fa, fb = torch.split(feat_conv, self.feat_channels, dim=-1)
+        fa = fa + feat_in[:, self.feat_inspective["previous"]:-self.feat_inspective["future"]]
+        feat_conv = fa * torch.sigmoid(fb)
+        feat_embed = self.feat_embedding(feat_conv) # (B, T', C')
+        feat_embed = self.layer_norm(feat_embed)
         feat_embed = torch.repeat_interleave(feat_embed, self.repeat_factor, dim=1) # (B=1, T'*H//M, C')
         T = feat_embed.size(1)
         
         # sampling network
         out_x_mb = torch.zeros(M, T, dtype=torch.float)
-        x_pre = encode_mulaw_torch(torch.zeros(B, M, dtype=torch.float), Q).long()
-        x_c_pre, x_f_pre = x_pre // Qh, x_pre % Qh
-        x_c_pre_embed = self.coarse_wav_embedding(x_c_pre + shift_band).sum(dim=1) # (B, Qe)
-        x_f_pre_embed = self.fine_wav_embedding(x_f_pre + shift_band).sum(dim=1)   # (B, Qe)
+        #x_pre = encode_mulaw_torch(torch.zeros(B, M, dtype=torch.float), Q).long()
+        #x_c_pre, x_f_pre = x_pre // Qh, x_pre % Qh
+        x_c_pre = torch.empty(B, M, dtype=torch.long).fill_(self.pad_value_coarse) # (B, M)
+        x_f_pre = torch.empty(B, M, dtype=torch.long).fill_(self.pad_value_fine) # (B, M)
+
+        x_c_pre_embed = self.coarse_wav_embedding(x_c_pre + shift_band).view(B, M*Qe) # (B, M*Qe)
+        x_f_pre_embed = self.fine_wav_embedding(x_f_pre + shift_band).view(B, M*Qe)   # (B, M*Qe)
 
         x_c_lpc = torch.empty(M, K, dtype=torch.long).fill_(self.pad_value_coarse) # (M, K)
         x_f_lpc = torch.empty(M, K, dtype=torch.long).fill_(self.pad_value_fine) # (M, K)
-        #x_c_lpc = x_c_lpc + shift_band.view(M, 1) # (M, K)
-        #x_f_lpc = x_f_lpc + shift_band.view(M, 1) # (M, K)
         
         ha = torch.zeros(B, coarse_gru_a.weight_hh.shape[1], dtype=torch.float) # (B, hidden_size)
         hb = torch.zeros(B, coarse_gru_b.weight_hh.shape[1], dtype=torch.float)
@@ -340,9 +352,10 @@ class MWDLP(nn.Module):
             logits_coarse, lpc_coarse = logits_coarse.view(M, Qh), lpc_coarse.view(M, K, 1) # (M, Qh) / (M, K, 1)
             x_c_lpc_embed = self.coarse_lpc_embedding(x_c_lpc + shift_band.view(M, 1) + shift_lpc) # (M, K, Qh)
             logits_coarse_delta = torch.sum(x_c_lpc_embed * lpc_coarse, dim=1) # (M, Qh)
-            #x_c_cur = mix_sampling(logits_coarse+logits_coarse_delta, dim=-1, h=3) # (M,)
-            x_c_cur = softmax_sampling(logits_coarse+logits_coarse_delta, dim=-1, temperature=0.7) # (M,)
-            x_c_cur_embed = self.coarse_wav_embedding(x_c_cur + shift_band).sum(dim=0).view(1, Qe) # (B=1, Qe)
+            #x_c_cur = mix_sampling(logits_coarse + logits_coarse_delta, dim=-1, h=3) # (M,)
+            #x_c_cur = gumbel_sampling(logits_coarse + logits_coarse_delta, dim=-1)
+            x_c_cur = softmax_sampling(logits_coarse + logits_coarse_delta, dim=-1, temperature=1.0) # (M,)
+            x_c_cur_embed = self.coarse_wav_embedding(x_c_cur + shift_band).view(B, M*Qe) # (B, M*Qe)
             
             input = torch.cat((feat_embed[:,i,:], x_c_cur_embed, hb), dim=-1)
             hc = fine_gru_c(input, hc)
@@ -351,9 +364,10 @@ class MWDLP(nn.Module):
             logits_fine, lpc_fine = logits_fine.view(M, Qh), lpc_fine.view(M, K, 1) # (M, Qh) / (M, K, 1)
             x_f_lpc_embed = self.fine_lpc_embedding(x_f_lpc + shift_band.view(M, 1) + shift_lpc) # (M, K, Qh)
             logits_fine_delta = torch.sum(x_f_lpc_embed * lpc_fine, dim=1) # (M, Qh)
-            #x_f_cur = mix_sampling(logits_fine+logits_fine_delta, dim=-1, h=2) # (M,)
-            x_f_cur = softmax_sampling(logits_fine+logits_fine_delta, dim=-1, temperature=0.7) # (M,)
-            x_f_cur_embed = self.fine_wav_embedding(x_f_cur + shift_band).sum(dim=0).view(1, Qe) # (B=1, Qe)
+            #x_f_cur = mix_sampling(logits_fine + logits_fine_delta, dim=-1, h=2) # (M,)
+            #x_f_cur = gumbel_sampling(logits_fine + logits_fine_delta, dim=-1)
+            x_f_cur = softmax_sampling(logits_fine + logits_fine_delta, dim=-1, temperature=1.0) # (M,)
+            x_f_cur_embed = self.fine_wav_embedding(x_f_cur + shift_band).view(B, M*Qe) # (B, M*Qe)
             
             # shift x
             x_c_pre_embed, x_f_pre_embed = x_c_cur_embed, x_f_cur_embed
@@ -371,21 +385,25 @@ class MWDLP(nn.Module):
     def generate(self, feat):
         
         # get params of modules
+        feat_in_weight = self.feat_in.weight.data.cpu().numpy() # (Cout, Cin)
+        feat_in_bias = self.feat_in.bias.data.cpu().numpy() # (Cout,)
         feat_conv_weight = self.feat_conv.weight.data.cpu().numpy() # (Cout, Cin, Kernel)
         feat_conv_bias = self.feat_conv.bias.data.cpu().numpy()
-        feat_upsample_weight = self.feat_upsample.weight.data.cpu().numpy() # (Cout, Cin, Kernel)
-        feat_upsample_bias = self.feat_upsample.bias.data.cpu().numpy()
         feat_embedding_weight = self.feat_embedding.weight.data.cpu().numpy() # (Cout, Cin)
         feat_embedding_bias = self.feat_embedding.bias.data.cpu().numpy()
         layer_norm_weight = self.layer_norm.weight.data.cpu().numpy() # (C,)
         layer_norm_bias = self.layer_norm.bias.data.cpu().numpy() # (C,)
-        coarse_wav_embedding_weight = self.coarse_wav_embedding.weight.data.cpu().numpy() # (n_class, dim)
-        fine_wav_embedding_weight = self.fine_wav_embedding.weight.data.cpu().numpy() # (n_class, dim)
+        coarse_wav_embedding_weight = self.coarse_wav_embedding.weight.data.cpu().numpy() # (M*Qh, Qe)
+        fine_wav_embedding_weight = self.fine_wav_embedding.weight.data.cpu().numpy() # (M*K*Qh, Qe)
+        coarse_lpc_embedding_weight = self.coarse_lpc_embedding.weight.data.cpu().numpy() # (K*M*Qh, Qh)
+        fine_lpc_embedding_weight = self.fine_lpc_embedding.weight.data.cpu().numpy() # (K*M*Qh, Qh)
         coarse_gru_a_weight_ih = self.coarse_gru_a.weight_ih_l0.data.cpu().numpy() # (3*hidden_size, input_size)
-        coarse_gru_a_weight_hh = (self.coarse_gru_a.weight_hh_l0_orig * self.coarse_gru_a.weight_hh_l0_mask).data.cpu().numpy() # (3*hidden_size, hidden_size)
+        coarse_gru_a_weight_hh = (self.coarse_gru_a.weight_hh_l0_orig * self.coarse_gru_a.weight_hh_l0_mask).data.cpu().numpy() if "weight_hh_l0_orig" in self.coarse_gru_a \
+             else self.coarse_gru_a.weight_hh_l0.data.cpu().numpy() # (3*hidden_size, hidden_size)
         coarse_gru_a_bias_ih = self.coarse_gru_a.bias_ih_l0.data.cpu().numpy() # (3*hidden_size,)
         coarse_gru_a_bias_hh = self.coarse_gru_a.bias_hh_l0.data.cpu().numpy() # (3*hidden_size,)
-        coarse_gru_b_weight_ih = (self.coarse_gru_b.weight_ih_l0_orig * self.coarse_gru_b.weight_ih_l0_mask).data.cpu().numpy() # (3*hidden_size, input_size)
+        coarse_gru_b_weight_ih = (self.coarse_gru_b.weight_ih_l0_orig * self.coarse_gru_b.weight_ih_l0_mask).data.cpu().numpy() if "weight_ih_l0_orig" in self.coarse_gru_b \
+              else self.coarse_gru_b.weight_ih_l0.data.cpu().numpy() # (3*hidden_size, input_size)
         coarse_gru_b_weight_hh = self.coarse_gru_b.weight_hh_l0.data.cpu().numpy() # (3*hidden_size, hidden_size)
         coarse_gru_b_bias_ih = self.coarse_gru_b.bias_ih_l0.data.cpu().numpy() # (3*hidden_size,)
         coarse_gru_b_bias_hh = self.coarse_gru_b.bias_hh_l0.data.cpu().numpy() # (3*hidden_size,)
@@ -393,17 +411,22 @@ class MWDLP(nn.Module):
         fine_gru_c_weight_hh = self.fine_gru_c.weight_hh_l0.data.cpu().numpy() # (3*hidden_size, hidden_size)
         fine_gru_c_bias_ih = self.fine_gru_c.bias_ih_l0.data.cpu().numpy() # (3*hidden_size,)
         fine_gru_c_bias_hh = self.fine_gru_c.bias_hh_l0.data.cpu().numpy() # (3*hidden_size,)
-        coarse_dualfc_linear1_weight = self.coarse_dualfc.linear1.weight.data.cpu().numpy() # (Cout, Cin)
-        coarse_dualfc_linear1_bias = self.coarse_dualfc.linear1.bias.data.cpu().numpy()
-        coarse_dualfc_linear2_weight = self.coarse_dualfc.linear2.weight.data.cpu().numpy() # (Cout, Cin)
-        coarse_dualfc_linear2_bias = self.coarse_dualfc.linear2.bias.data.cpu().numpy()
-        fine_dualfc_linear1_weight = self.fine_dualfc.linear1.weight.data.cpu().numpy() # (Cout, Cin)
-        fine_dualfc_linear1_bias = self.fine_dualfc.linear1.bias.data.cpu().numpy()
-        fine_dualfc_linear2_weight = self.fine_dualfc.linear2.weight.data.cpu().numpy() # (Cout, Cin)
-        fine_dualfc_linear2_bias = self.fine_dualfc.linear2.bias.data.cpu().numpy()
+        coarse_dualfc_fc1_weight = self.coarse_dualfc.fc1.weight.data.cpu().numpy() # (Cout, Cin)
+        coarse_dualfc_fc1_bias = self.coarse_dualfc.fc1.bias.data.cpu().numpy()
+        coarse_dualfc_fc2_weight = self.coarse_dualfc.fc2.weight.data.cpu().numpy() # (Cout, Cin)
+        coarse_dualfc_fc2_bias = self.coarse_dualfc.fc2.bias.data.cpu().numpy()
+        coarse_dualfc_fc3_weight = self.coarse_dualfc.fc3.weight.data.cpu().numpy() # (Cout, Cin)
+        coarse_dualfc_fc3_bias = self.coarse_dualfc.fc3.bias.data.cpu().numpy()
+        fine_dualfc_fc1_weight = self.fine_dualfc.fc1.weight.data.cpu().numpy() # (Cout, Cin)
+        fine_dualfc_fc1_bias = self.fine_dualfc.fc1.bias.data.cpu().numpy()
+        fine_dualfc_fc2_weight = self.fine_dualfc.fc2.weight.data.cpu().numpy() # (Cout, Cin)
+        fine_dualfc_fc2_bias = self.fine_dualfc.fc2.bias.data.cpu().numpy()
+        fine_dualfc_fc3_weight = self.fine_dualfc.fc3.weight.data.cpu().numpy() # (Cout, Cin)
+        fine_dualfc_fc3_bias = self.fine_dualfc.fc3.bias.data.cpu().numpy()
         
         sigmoid = lambda x: 1 / (1 + np.exp(-x))
         relu = lambda x: np.maximum(0, x)
+        tanh = lambda x: (1 - np.exp(-2*x)) / (2 + np.exp(-2*x))
         
         def glu(x, axis=-1):
             xa, xb = np.split(x, 2, axis=axis)
@@ -446,11 +469,12 @@ class MWDLP(nn.Module):
             h = (1 - z) * n + z * h
             return h
         
-        def dual_fc(x, w1, b1, w2, b2, M, Q):
+        def dual_fc(x, w1, b1, w2, b2, w3, b3, M, K, Q):
             x = linear(x, w1, b1)
-            x = relu(x)
-            logits = linear(x, w2, b2).reshape(M, Q) # (M, Q)
-            return logits
+            x = tanh(x)
+            lpc = linear(x, w2, b2).reshape(M, K) # (M, K, 1)
+            logits = linear(x.reshape(M, Q), w3, b3) # (M, Q)
+            return logits, lpc
         
         def gumbel_sampling(logits):
             u = np.random.uniform(0., 1., logits.shape) # (M, Q)
@@ -476,7 +500,9 @@ class MWDLP(nn.Module):
         
         # config vars
         Q, Qh, Qe = self.Q, self.Qh, self.wav_embedding_size
-        M = self.num_band
+        M, K = self.num_band, self.num_lpc
+        shift_band = self.shift_band.numpy() # (M,)
+        shift_lpc = self.shift_lpc.numpy() # (K,)
         
         # feat: mel, (T', C)
         if isinstance(feat, torch.Tensor):
@@ -484,46 +510,64 @@ class MWDLP(nn.Module):
         assert feat.shape[1] == self.feat_channels
         
         # auxiliary network
-        feat = glu(conv(feat, feat_conv_weight, feat_conv_bias), -1)
-        feat = linear(feat, feat_upsample_weight, feat_upsample_bias)
-        var, mean = np.var(feat, axis=-1, keepdims=True), np.mean(feat, axis=-1, keepdims=True)
-        feat = (feat - mean) / np.sqrt(var + 1e-5)
-        feat = feat * layer_norm_weight + layer_norm_bias
-        feat_embed = linear(feat, feat_embedding_weight, feat_embedding_bias)
+        feat_in = linear(feat, feat_in_weight, feat_in_bias) # (T', C)
+        feat_conv = conv(feat_in, feat_conv_weight, feat_conv_bias)
+        fa, fb = np.split(feat_conv, 2, axis=-1)
+        fa = fa + feat_in[:, self.feat_inspective["previous"]:-self.feat_inspective["future"]]
+        feat_conv = fa * sigmoid(fb)
+        feat_embed = linear(feat_conv, feat_embedding_weight, feat_embedding_bias) # (T',C')
+        var, mean = np.var(feat_embed, axis=-1, keepdims=True), np.mean(feat_embed, axis=-1, keepdims=True)
+        feat_embed = (feat_embed - mean) / np.sqrt(var + 1e-5)
+        feat_embed = feat_embed * layer_norm_weight + layer_norm_bias
         feat_embed = np.repeat(feat_embed, self.repeat_factor, axis=0) # (T, C')
         T = feat_embed.shape[0]
         
         # sampling network
         out_x_mb = np.zeros((M, T), dtype=np.float32) # (M,T)
-        x_pre = encode_mulaw_numpy(np.zeros(M, dtype=np.float32), Q)
-        x_c_pre, x_f_pre = x_pre // Qh, x_pre % Qh
-        x_c_pre_embed = embedding(x_c_pre, coarse_wav_embedding_weight) # (M,Qe)
-        x_f_pre_embed = embedding(x_f_pre, fine_wav_embedding_weight)   # (M,Qe)
+        #x_pre = encode_mulaw_numpy(np.zeros(M, dtype=np.float32), Q)
+        #x_c_pre, x_f_pre = x_pre // Qh, x_pre % Qh
+        x_c_pre = np.empty((M,), dtype=np.int32).fill(self.pad_value_coarse)
+        x_f_pre = np.empty((M,), dtype=np.int32).fill(self.pad_value_fine)
+        x_c_pre_embed = embedding(x_c_pre + shift_band, coarse_wav_embedding_weight).reshape(-1) # (M*Qe,)
+        x_f_pre_embed = embedding(x_f_pre + shift_band, fine_wav_embedding_weight).reshape(-1)   # (M*Qe,)
+
+        x_c_lpc = np.empty((M, K), dtype=np.int32).fill(self.pad_value_coarse)
+        x_f_lpc = np.empty((M, K), dtype=np.int32).fill(self.pad_value_fine)
         
         ha = np.zeros(coarse_gru_a_weight_hh.shape[1], dtype=np.float32)
         hb = np.zeros(coarse_gru_b_weight_hh.shape[1], dtype=np.float32)
         hc = np.zeros(fine_gru_c_weight_hh.shape[1], dtype=np.float32)
         
         for i in range(out_x_mb.shape[1]):
-            input = np.concatenate((feat_embed[i,:], x_c_pre_embed.reshape(-1), x_f_pre_embed.reshape(-1)))
+            input = np.concatenate((feat_embed[i,:], x_c_pre_embed, x_f_pre_embed))
             ha = grucell(input, ha, coarse_gru_a_weight_ih, coarse_gru_a_weight_hh, coarse_gru_a_bias_ih, coarse_gru_a_bias_hh)
             
             input = np.concatenate((feat_embed[i,:], ha))
             hb = grucell(input, hb, coarse_gru_b_weight_ih, coarse_gru_b_weight_hh, coarse_gru_b_bias_ih, coarse_gru_b_bias_hh)
             
-            logits_x_c = dual_fc(hb, coarse_dualfc_linear1_weight, coarse_dualfc_linear1_bias, \
-                coarse_dualfc_linear2_weight, coarse_dualfc_linear2_bias, M, Qh)
-            x_c_cur = mix_sampling(logits_x_c, h=3) # (M,)
-            x_c_cur_embed = embedding(x_c_cur, coarse_wav_embedding_weight) # (M, Qh)
+            logits_coarse, lpc_coarse = dual_fc(hb, coarse_dualfc_fc1_weight, coarse_dualfc_fc1_bias,
+                coarse_dualfc_fc2_weight, coarse_dualfc_fc2_bias, coarse_dualfc_fc3_weight, coarse_dualfc_fc3_bias, M, K, Qh)
+            x_c_lpc_embed = embedding(x_c_lpc + shift_band.view(M, 1) + shift_lpc, coarse_lpc_embedding_weight) # (M, K, Qh)
+            logits_coarse_delta = (x_c_lpc_embed * lpc_coarse).sum(1) # (M, Qh)
+            # x_c_cur = gumbel_sampling(logits_coarse + logits_coarse_delta, dim=-1)
+            x_c_cur = mix_sampling(logits_coarse + logits_coarse_delta, h=3) # (M,)
+            x_c_cur_embed = embedding(x_c_cur + shift_band, coarse_wav_embedding_weight).reshape(-1) # (M*Qe,)
             
-            input = np.concatenate((feat_embed[i,:], x_c_cur_embed.reshape(-1), hb))
+            input = np.concatenate((feat_embed[i,:], x_c_cur_embed, hb))
             hc = grucell(input, hc, fine_gru_c_weight_ih, fine_gru_c_weight_hh, fine_gru_c_bias_ih, fine_gru_c_bias_hh)
-            logits_x_f = dual_fc(hc, fine_dualfc_linear1_weight, fine_dualfc_linear1_bias, \
-                fine_dualfc_linear2_weight, fine_dualfc_linear2_bias, M, Qh)
-            x_f_cur = mix_sampling(logits_x_f, h=2) # (M,)
-            x_f_cur_embed = embedding(x_f_cur, fine_wav_embedding_weight)
+            logits_fine, lpc_fine = dual_fc(hc, fine_dualfc_fc1_weight, fine_dualfc_fc1_bias,
+                fine_dualfc_fc2_weight, fine_dualfc_fc2_bias, fine_dualfc_fc3_weight, fine_dualfc_fc3_bias, M, K, Qh)
+            x_f_lpc_embed = embedding(x_f_lpc + shift_band.view(M, 1) + shift_lpc, fine_lpc_embedding_weight) # (M, K, Qh)
+            logits_fine_delta = (x_f_lpc_embed * lpc_fine).sum(1) # (M, Qh)
+            #x_f_cur = gumbel_sampling(logits_fine + logits_fine_delta, dim=-1)
+            x_f_cur = mix_sampling(logits_fine + logits_fine_delta, h=2) # (M,)
+            x_f_cur_embed = embedding(x_f_cur + shift_band, fine_wav_embedding_weight).reshape(-1) # (M*Qe,)
             
             x_c_pre_embed, x_f_pre_embed = x_c_cur_embed, x_f_cur_embed
+            x_c_lpc[:, :-1] = x_c_lpc[:, 1:]
+            x_c_lpc[:, -1] = x_c_cur
+            x_f_lpc[:, :-1] = x_f_lpc[:, 1:]
+            x_f_lpc[:, -1] = x_f_cur
             
             x_cur = x_c_cur * Qh + x_f_cur
             x = decode_mulaw_numpy(x_cur, Q)
