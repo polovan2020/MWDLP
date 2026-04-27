@@ -21,8 +21,8 @@ def logmelfilterbank(
     mel_filter: np.ndarray,
     sampling_rate: int,
     fft_size: int = 1024,
-    hop_size: int = 256,
     win_size: int = None,
+    hop_size: int = 256,
     f0_min: int = None,
     f0_max: int = None,
     eps: float = 1e-7,
@@ -85,7 +85,7 @@ def process_wav_files(wav_files_part, dump_dir, config):
             # Extract mel spectrogram
             mel = logmelfilterbank(x, mel_filter,
                 sampling_rate=config["sampling_rate"], fft_size=config["fft_size"], hop_size=config["hop_size"],
-                f0_min=config["f0_min"], f0_max=config["f0_max"])
+                win_size=config["win_size"], f0_min=config["f0_min"], f0_max=config["f0_max"])
             
             # Save mel spectrogram
             mel_path = os.path.join(dump_dir, f"{utt_id}.npy")

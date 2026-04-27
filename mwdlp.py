@@ -165,8 +165,6 @@ class MWDLP(nn.Module):
         nn.init.constant_(self.feat_in.bias, 0.0)
         nn.init.constant_(self.feat_conv.bias, 0.0)
         nn.init.constant_(self.feat_embedding.bias, 0.0)
-        nn.init.constant_(self.coarse_lpc_embedding.weight, 0.0)
-        nn.init.constant_(self.fine_lpc_embedding.weight, 0.0)
         
         # apply weight norm
         if use_weight_norm:

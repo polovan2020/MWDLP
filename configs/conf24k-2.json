@@ -1,0 +1,71 @@
+{
+  "sampling_rate": 24000,
+  "fft_size": 2048,
+  "win_size": 720,
+  "hop_size": 240,
+  "num_mel": 80,
+  "f0_min": 70,
+  "f0_max": 12000,
+  "alpha": 0.85,
+  "quantized_bit": 10,
+  "feat_inspective": {
+    "previous": 5,
+    "current": 1,
+    "future": 1
+  },
+
+  "num_band": 6,
+  "taps": 46,
+  "beta": 6.0,
+
+  "num_lpc": 8,
+
+  "model_type": "MWDLP2",
+  "model_params": {
+    "feat_channels": 80,
+    "feat_embedding_size": 320,
+    "repeat_factor": 240,
+    "wav_embedding_size": 64,
+    "gru_hidden_sizes": {
+      "coarse_a": 1024,
+      "coarse_b": 32,
+      "fine_c": 32
+    },
+    "gru_a_hidden_sparsity_densities": [0.09, 0.09, 0.12],
+    "gru_b_input_sparsity_densities": [1.0, 1.0, 1.0],
+    "use_weight_norm": true
+  },
+
+  "optimizer_type": "Adam",
+  "optimizer_params": {
+    "lr": 0.0001,
+    "eps": 1.0e-8,
+    "weight_decay": 0.0
+  },
+  "grad_norm": 10,
+
+  "scheduler_type": "StepLR",
+  "scheduler_params": {
+    "step_size": 1000000,
+    "gamma": 0.5
+  },
+
+  "lambda_loss_coarse": 1.0,
+  "lambda_loss_fine": 1.0,
+  "lambda_loss_L1": 1e-4,
+
+  "sparsity_train_steps": {
+    "start_steps": 600000,
+    "end_steps": 800000,
+    "interval": 20000
+  },
+
+  "batch_size": 32,
+  "segment_size": 4000,
+  "train_max_steps": 2000000,
+  "save_interval_steps": 10000,
+  "eval_interval_steps": 10000,
+  "log_interval_steps": 2000,
+  "pin_memory": true,
+  "num_workers": 8
+}

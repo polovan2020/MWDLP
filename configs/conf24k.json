@@ -1,6 +1,7 @@
 {
   "sampling_rate": 24000,
   "fft_size": 2048,
+  "win_size": 720,
   "hop_size": 240,
   "num_mel": 80,
   "f0_min": 70,
