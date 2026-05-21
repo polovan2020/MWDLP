@@ -106,15 +106,17 @@ class Trainer(object):
         batch = [x.to(self.device) for x in batch]
                 
         # logits_c/logits_f: (B,T,M,Q)
-        loss_coarse, loss_fine, loss_L1 = self.model(*batch, steps=self.steps, **self.config["sparsity_train_steps"])
+        loss_coarse, loss_fine, loss_L1, loss_var = self.model(*batch, steps=self.steps, **self.config["sparsity_train_steps"])
         
         # cross entropy loss
         self.total_train_loss["train/loss_coarse"] += loss_coarse.item()
         self.total_train_loss["train/loss_fine"] += loss_fine.item()
         self.total_train_loss["train/loss_L1"] += loss_L1.item()
+        self.total_train_loss["train/loss_var"] += loss_var.item()
         total_loss = self.config["lambda_loss_coarse"] * loss_coarse + \
             self.config["lambda_loss_fine"] * loss_fine + \
-            self.config["lambda_loss_L1"] * loss_L1
+            self.config["lambda_loss_L1"] * loss_L1 + \
+            self.config["lambda_loss_var"] * loss_var
         
         self.total_train_loss["train/total_loss"] += total_loss.item()
 
@@ -170,16 +172,18 @@ class Trainer(object):
         batch = [x.to(self.device) for x in batch]
         
         # logits_c/logits_f: (B,T,M,Q)
-        loss_coarse, loss_fine, loss_L1 = self.model(*batch, steps=self.steps, **self.config["sparsity_train_steps"])
+        loss_coarse, loss_fine, loss_L1, loss_var = self.model(*batch, steps=self.steps, **self.config["sparsity_train_steps"])
         
         # cross entropy loss
         self.total_eval_loss["eval/loss_coarse"] += loss_coarse.item()
         self.total_eval_loss["eval/loss_fine"] += loss_fine.item()
         self.total_eval_loss["eval/loss_L1"] += loss_L1.item()
+        self.total_eval_loss["eval/loss_var"] += loss_var.item()
         
         total_loss = self.config["lambda_loss_coarse"] * loss_coarse + \
             self.config["lambda_loss_fine"] * loss_fine + \
-            self.config["lambda_loss_L1"] * loss_L1
+            self.config["lambda_loss_L1"] * loss_L1 + \
+            self.config["lambda_loss_var"] * loss_var
         
         self.total_eval_loss["eval/total_loss"] += total_loss.item()
         
@@ -326,6 +330,8 @@ def main():
         "num_lpc": config["num_lpc"],
         "quantized_bit": config["quantized_bit"],
         "feat_inspective": config["feat_inspective"],
+        "mel_gain": config["mel_gain"],
+        "mel_bias": config["mel_bias"]
     }
     train_dataset = AudioMelSCPDataset(scpfn=args.train_scp, **dataset_params)
     logging.info(f"The number of training files = {len(train_dataset)}.")
@@ -384,7 +390,9 @@ def main():
         "taps": config["taps"],
         "alpha": config["alpha"],
         "sampling_rate": config["sampling_rate"],
-        "hop_size": config["hop_size"]
+        "hop_size": config["hop_size"],
+        "mel_gain": config["mel_gain"],
+        "mel_bias": config["mel_bias"]
     })
     model = getattr(networks, config["model_type"])(**config["model_params"]).to(device)
     logging.info(model)

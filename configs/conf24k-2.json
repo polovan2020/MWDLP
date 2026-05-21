@@ -53,6 +53,7 @@
   "lambda_loss_coarse": 1.0,
   "lambda_loss_fine": 1.0,
   "lambda_loss_L1": 1e-4,
+  "lambda_loss_var": 1e-4,
 
   "sparsity_train_steps": {
     "start_steps": 600000,

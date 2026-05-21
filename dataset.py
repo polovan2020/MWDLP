@@ -10,9 +10,20 @@ import torch
 from torch.utils.data import Dataset
 from utils import encode_mulaw_numpy
 
-def load_scpfn(filename, split="|"):
-    with open(filename, encoding='utf-8') as f:
-        scplist = [line.strip().split(split) for line in f]
+def _load_scpfn(filename, split="|"):
+    with open(filename, 'rt', encoding='utf-8') as f:
+        lines = f.readlines()
+    
+    scplist = []
+    for line in lines:
+        line = line.strip()
+        if line.startswith("#"):
+            continue
+        elif line.startswith("!"):
+            scplist += _load_scpfn(line[1:].strip())
+        elif len(line) > 0:
+            scplist.append(line.split(split))
+    
     return scplist
 
 
@@ -30,6 +41,8 @@ class AudioMelSCPDataset(Dataset):
         num_lpc : int,
         quantized_bit : int,
         feat_inspective : dict,
+        mel_gain : list,
+        mel_bias : list,
     ):
         """Initialize dataset.
         """
@@ -38,7 +51,7 @@ class AudioMelSCPDataset(Dataset):
         if segment_size % hop_size != 0:
             segment_size += hop_size - (segment_size % hop_size)
         
-        _scplist = load_scpfn(scpfn, "|") # [(wavfn_mb, melfn_fb), ...]
+        _scplist = _load_scpfn(scpfn, "|") # [(wavfn_mb, melfn_fb), ...]
         self.scplist = []
         _ndrop = 0
         for i in range(len(_scplist)):
@@ -75,6 +88,8 @@ class AudioMelSCPDataset(Dataset):
         self.num_lpc = num_lpc
         self.quantized_bit = quantized_bit
         self.feat_inspective = feat_inspective
+        self.mel_gain = np.array(mel_gain, dtype=np.float32)
+        self.mel_bias = np.array(mel_bias, dtype=np.float32)
         self.Q, self.Qh = 2**self.quantized_bit, 2**(self.quantized_bit//2)
 
     def __getitem__(self, idx):
@@ -135,6 +150,9 @@ class AudioMelSCPDataset(Dataset):
         audio = encode_mulaw_numpy(audio, self.Q)
         audio_coarse = audio // self.Qh
         audio_fine = audio % self.Qh
+
+        # normalize feat
+        feat = self.mel_gain * feat + self.mel_bias
 
         # convert to tensor
         feat = torch.from_numpy(feat).float() # (T', C)

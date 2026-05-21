@@ -254,9 +254,10 @@ class MWDLP2(nn.Module):
         logits_fine = torch.permute(logits_fine, (0, 3, 1, 2))
         loss_coarse = F.cross_entropy(logits_coarse, x_c_cur, reduction="mean")
         loss_fine = F.cross_entropy(logits_fine, x_f_cur, reduction="mean")
-        loss_L1 = (logits_coarse.abs() + logits_fine.abs()).mean()
+        loss_L1 = logits_coarse.abs().mean() + logits_fine.abs().mean()
+        loss_var = logits_coarse.var(-1).reciprocal().mean() + logits_fine.var(-1).reciprocal().mean()
         
-        return loss_coarse, loss_fine, loss_L1
+        return loss_coarse, loss_fine, loss_L1, loss_var
     
     @torch.no_grad()
     def infer(self, feat):

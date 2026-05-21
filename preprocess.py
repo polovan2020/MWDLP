@@ -70,7 +70,7 @@ def process_wav_files(wav_files_part, dump_dir, config):
     for utt_id, wav_path in wav_files_part.items():
         try:
             # Read audio file
-            x, _ = librosa.load(wav_path, sr=config["sampling_rate"])
+            x, _ = librosa.load(wav_path, sr=config["sampling_rate"], res_type="fft")
 
             # Check audio is mono
             assert x.ndim == 1, f"{utt_id} seems to be multi-channel signal."
