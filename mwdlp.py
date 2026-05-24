@@ -229,7 +229,7 @@ class MWDLP(nn.Module):
         
         # sampling network
         x_c_pre_embed = self.coarse_wav_embedding(x_c_pre + self.shift_band).view(B, -1, self.num_band*self.wav_embedding_size) # (B, T, num_band*wav_embedding_size)
-        x_f_pre_embed = self.fine_wav_embedding(x_f_pre + self.shift_band).view(B, -1, self.num_band*self.wav_embedding_size) # (B, T, num_band*wav_embedding_size)
+        x_f_pre_embed = self.fine_wav_embedding(x_f_pre + self.shift_band).view(B, -1, self.num_band*self.wav_embedding_size)   # (B, T, num_band*wav_embedding_size)
         x_c_cur_embed = self.coarse_wav_embedding(x_c_cur + self.shift_band).view(B, -1, self.num_band*self.wav_embedding_size) # (B, T, num_band*wav_embedding_size)
         
         self.coarse_gru_a.flatten_parameters()
@@ -346,9 +346,9 @@ class MWDLP(nn.Module):
             input = hb.unsqueeze(1) # (B=1, T=1, C)
             logits_coarse = self.coarse_dualinear(input) # (B, T, M, Qh)
             logits_coarse = logits_coarse.view(M, Qh) # (M, Qh)
-            #x_c_cur = mix_sampling(logits_coarse, dim=-1, h=3) # (M,)
+            x_c_cur = mix_sampling(logits_coarse, dim=-1, h=3) # (M,)
             #x_c_cur = gumbel_sampling(logits_coarse, dim=-1)
-            x_c_cur = softmax_sampling(logits_coarse, dim=-1, temperature=0.7) # (M,)
+            #x_c_cur = softmax_sampling(logits_coarse, dim=-1, temperature=0.7) # (M,)
             x_c_cur_embed = self.coarse_wav_embedding(x_c_cur + shift_band).view(B, M*Qe) # (B, M*Qe)
             
             input = torch.cat((feat_embed[:,i,:], x_c_cur_embed, hb), dim=-1)
@@ -359,9 +359,9 @@ class MWDLP(nn.Module):
             x_f_lpc_embed = self.lpc_embedding(x_f_lpc + shift_band.view(M, 1)) # (M, K, Qh)
             logits_fine_delta = torch.sum(x_f_lpc_embed * lpc_fine, dim=1) # (M, Qh)
             logits_fine = logits_fine + logits_fine_delta # (M, Qh)
-            #x_f_cur = mix_sampling(logits_fine, dim=-1, h=2) # (M,)
+            x_f_cur = mix_sampling(logits_fine, dim=-1, h=2) # (M,)
             #x_f_cur = gumbel_sampling(logits_fine, dim=-1)
-            x_f_cur = softmax_sampling(logits_fine, dim=-1, temperature=0.7) # (M,)
+            #x_f_cur = softmax_sampling(logits_fine, dim=-1, temperature=0.7) # (M,)
             x_f_cur_embed = self.fine_wav_embedding(x_f_cur + shift_band).view(B, M*Qe) # (B, M*Qe)
             
             # shift x
@@ -375,200 +375,5 @@ class MWDLP(nn.Module):
             #print(f"i={i} ", F.softmax(logits_x_c,-1).max(-1)[0], F.softmax(logits_x_f,-1).max(-1)[0], x_c_cur, x_f_cur)
             
         return out_x_mb # (M,T)
-    
-    def generate(self, feat):
-        
-        # get params of modules
-        feat_in_weight = self.feat_in.weight.data.cpu().numpy() # (Cout, Cin)
-        feat_in_bias = self.feat_in.bias.data.cpu().numpy() # (Cout,)
-        feat_conv_weight = self.feat_conv.weight.data.cpu().numpy() # (Cout, Cin, Kernel)
-        feat_conv_bias = self.feat_conv.bias.data.cpu().numpy()
-        feat_embedding_weight = self.feat_embedding.weight.data.cpu().numpy() # (Cout, Cin)
-        feat_embedding_bias = self.feat_embedding.bias.data.cpu().numpy()
-        layer_norm_weight = self.layer_norm.weight.data.cpu().numpy() # (C,)
-        layer_norm_bias = self.layer_norm.bias.data.cpu().numpy() # (C,)
-        coarse_wav_embedding_weight = self.coarse_wav_embedding.weight.data.cpu().numpy() # (M*Qh, Qe)
-        fine_wav_embedding_weight = self.fine_wav_embedding.weight.data.cpu().numpy() # (M*K*Qh, Qe)
-        coarse_lpc_embedding_weight = self.coarse_lpc_embedding.weight.data.cpu().numpy() # (K*M*Qh, Qh)
-        fine_lpc_embedding_weight = self.fine_lpc_embedding.weight.data.cpu().numpy() # (K*M*Qh, Qh)
-        coarse_gru_a_weight_ih = self.coarse_gru_a.weight_ih_l0.data.cpu().numpy() # (3*hidden_size, input_size)
-        coarse_gru_a_weight_hh = (self.coarse_gru_a.weight_hh_l0_orig * self.coarse_gru_a.weight_hh_l0_mask).data.cpu().numpy() if "weight_hh_l0_orig" in self.coarse_gru_a \
-             else self.coarse_gru_a.weight_hh_l0.data.cpu().numpy() # (3*hidden_size, hidden_size)
-        coarse_gru_a_bias_ih = self.coarse_gru_a.bias_ih_l0.data.cpu().numpy() # (3*hidden_size,)
-        coarse_gru_a_bias_hh = self.coarse_gru_a.bias_hh_l0.data.cpu().numpy() # (3*hidden_size,)
-        coarse_gru_b_weight_ih = (self.coarse_gru_b.weight_ih_l0_orig * self.coarse_gru_b.weight_ih_l0_mask).data.cpu().numpy() if "weight_ih_l0_orig" in self.coarse_gru_b \
-              else self.coarse_gru_b.weight_ih_l0.data.cpu().numpy() # (3*hidden_size, input_size)
-        coarse_gru_b_weight_hh = self.coarse_gru_b.weight_hh_l0.data.cpu().numpy() # (3*hidden_size, hidden_size)
-        coarse_gru_b_bias_ih = self.coarse_gru_b.bias_ih_l0.data.cpu().numpy() # (3*hidden_size,)
-        coarse_gru_b_bias_hh = self.coarse_gru_b.bias_hh_l0.data.cpu().numpy() # (3*hidden_size,)
-        fine_gru_c_weight_ih = (self.fine_gru_c.weight_ih_l0_orig * self.fine_gru_c.weight_ih_l0_mask).data.cpu().numpy() # (3*hidden_size, input_size)
-        fine_gru_c_weight_hh = self.fine_gru_c.weight_hh_l0.data.cpu().numpy() # (3*hidden_size, hidden_size)
-        fine_gru_c_bias_ih = self.fine_gru_c.bias_ih_l0.data.cpu().numpy() # (3*hidden_size,)
-        fine_gru_c_bias_hh = self.fine_gru_c.bias_hh_l0.data.cpu().numpy() # (3*hidden_size,)
-        coarse_dualfc_fc1_weight = self.coarse_dualinear.fc1.weight.data.cpu().numpy() # (Cout, Cin)
-        coarse_dualfc_fc1_bias = self.coarse_dualinear.fc1.bias.data.cpu().numpy()
-        coarse_dualfc_fc2_weight = self.coarse_dualinear.fc2.weight.data.cpu().numpy() # (Cout, Cin)
-        coarse_dualfc_fc2_bias = self.coarse_dualinear.fc2.bias.data.cpu().numpy()
-        fine_dualfc_fc1_weight = self.fine_dualfc.fc1.weight.data.cpu().numpy() # (Cout, Cin)
-        fine_dualfc_fc1_bias = self.fine_dualfc.fc1.bias.data.cpu().numpy()
-        fine_dualfc_fc2_weight = self.fine_dualfc.fc2.weight.data.cpu().numpy() # (Cout, Cin)
-        fine_dualfc_fc2_bias = self.fine_dualfc.fc2.bias.data.cpu().numpy()
-        fine_dualfc_fatcotr = self.fine_dualfc.fatcotr.data.cpu().numpy()
-        
-        sigmoid = lambda x: 1 / (1 + np.exp(-x))
-        relu = lambda x: np.maximum(0, x)
-        tanh = lambda x: (1 - np.exp(-2*x)) / (2 + np.exp(-2*x))
-        
-        def glu(x, axis=-1):
-            xa, xb = np.split(x, 2, axis=axis)
-            x = xa * sigmoid(xb)
-            return x
-        
-        def linear(x, w, b):
-            return np.matmul(x, w.T) + b
-        
-        def embedding(x, w):
-            return w[x]
-        
-        def conv(x, w, b):
-            # x: (T, Cin); y: (T-k+1, Cout); w:(Cout, Cin, k); b:(Cout,)
-            y = np.zeros((x.shape[0]-w.shape[2]+1, w.shape[0]), dtype=np.float32)
-            for i in range(len(y)):
-                y[i,:] = b
-                for k in range(w.shape[2]):
-                    y[i,:] += np.matmul(x[i+k,:], w[:,:,k].T)
-            return y
-        
-        def convtranspose1d(x, w, b):
-            # x: (T, Cin); y: (T*k, Cout); w:(Cin, Cout, k); b:(Cout,)
-            y = np.zeros((x.shape[0]*w.shape[2], w.shape[0]), dtype=np.float32)
-            u = w.shape[2]
-            for i in range(len(x)):
-                for k in range(u):
-                    y[i*u+k,:] = b
-                    y[i*u+k,:] += np.matmul(x[i,:], w[:,:,k])
-            return y
-        
-        def grucell(x, h, w_ih, w_hh, b_ih, b_hh):
-            rzn_ih = np.matmul(x, w_ih.T) + b_ih
-            rzn_hh = np.matmul(h, w_hh.T) + b_hh
-            rz_ih, n_ih = rzn_ih[:rzn_ih.shape[-1] * 2 // 3], rzn_ih[rzn_ih.shape[-1] * 2 // 3:]
-            rz_hh, n_hh = rzn_hh[:rzn_hh.shape[-1] * 2 // 3], rzn_hh[rzn_hh.shape[-1] * 2 // 3:]
-            rz = sigmoid(rz_ih + rz_hh)
-            r, z = np.split(rz, 2, -1)
-            n = np.tanh(n_ih + r * n_hh)
-            h = (1 - z) * n + z * h
-            return h
-        
-        def dual_fc(x, w1, b1, w2, b2, f, M, K, Q):
-            x = linear(x, w1, b1)
-            x = relu(x).reshape(M, Q*2+K*2)
-            x = linear(x, w2, b2)
-            x0, x1, x2 = np.split(x, [Q*2, K, K], -1)
-            x0 = np.tanh(x0) * f
-            logits = np.sum(x0.reshape(M, 2, Q), axis=1, keepdims=False)
-            lpc = np.tanh(x1) * np.exp(x2)
-            return logits, lpc
-        
-        def dual_linear(x, w1, b1, w2, b2, M, Q):
-            x = linear(x, w1, b1)
-            x = relu(x).reshape(M, Q)
-            logits = linear(x, w2, b2) # (M, Q)
-            return logits
-        
-        def gumbel_sampling(logits):
-            u = np.random.uniform(0., 1., logits.shape) # (M, Q)
-            logits_gumbel = logits - np.log(-np.log(u))
-            indices = np.argmax(logits_gumbel, axis=1)
-            return indices
-        
-        def softmax_sampling(logits):
-            ps = np.exp(logits) # (M,Q)
-            ps = ps / np.sum(ps, axis=-1, keepdims=True)
-            m = [ np.random.choice(len(p),p=p) for p in ps ]
-            return np.array(m, dtype=np.int)
-        
-        def max_sampling(logits):
-            indices = np.argmax(logits, axis=1)
-            return indices
-        
-        def mix_sampling(logits, h):
-            g = gumbel_sampling(logits)
-            m = max_sampling(logits)
-            g[:h] = m[:h]
-            return g
-        
-        # config vars
-        Q, Qh, Qe = self.Q, self.Qh, self.wav_embedding_size
-        M, K = self.num_band, self.num_lpc
-        shift_band = self.shift_band.numpy() # (M,)
-        
-        # feat: mel, (T', C)
-        if isinstance(feat, torch.Tensor):
-            feat = feat.cpu().numpy()
-        assert feat.shape[1] == self.feat_channels
-        
-        # auxiliary network
-        feat_in = linear(feat, feat_in_weight, feat_in_bias) # (T', C)
-        feat_conv = conv(feat_in, feat_conv_weight, feat_conv_bias)
-        fa, fb = np.split(feat_conv, 2, axis=-1)
-        fa = fa + feat_in[:, self.feat_inspective["previous"]:-self.feat_inspective["future"]]
-        feat_conv = fa * sigmoid(fb)
-        feat_embed = linear(feat_conv, feat_embedding_weight, feat_embedding_bias) # (T',C')
-        var, mean = np.var(feat_embed, axis=-1, keepdims=True), np.mean(feat_embed, axis=-1, keepdims=True)
-        feat_embed = (feat_embed - mean) / np.sqrt(var + 1e-5)
-        feat_embed = feat_embed * layer_norm_weight + layer_norm_bias
-        feat_embed = np.repeat(feat_embed, self.repeat_factor, axis=0) # (T, C')
-        T = feat_embed.shape[0]
-        
-        # sampling network
-        out_x_mb = np.zeros((M, T), dtype=np.float32) # (M,T)
-        #x_pre = encode_mulaw_numpy(np.zeros(M, dtype=np.float32), Q)
-        #x_c_pre, x_f_pre = x_pre // Qh, x_pre % Qh
-        x_c_pre = np.empty((M,), dtype=np.int32).fill(self.pad_value_coarse)
-        x_f_pre = np.empty((M,), dtype=np.int32).fill(self.pad_value_fine)
-        x_c_pre_embed = embedding(x_c_pre + shift_band, coarse_wav_embedding_weight).reshape(-1) # (M*Qe,)
-        x_f_pre_embed = embedding(x_f_pre + shift_band, fine_wav_embedding_weight).reshape(-1)   # (M*Qe,)
-
-        x_f_lpc = np.empty((M, K), dtype=np.int32).fill(self.pad_value_fine)
-        
-        ha = np.zeros(coarse_gru_a_weight_hh.shape[1], dtype=np.float32)
-        hb = np.zeros(coarse_gru_b_weight_hh.shape[1], dtype=np.float32)
-        hc = np.zeros(fine_gru_c_weight_hh.shape[1], dtype=np.float32)
-        
-        for i in range(out_x_mb.shape[1]):
-            input = np.concatenate((feat_embed[i,:], x_c_pre_embed, x_f_pre_embed))
-            ha = grucell(input, ha, coarse_gru_a_weight_ih, coarse_gru_a_weight_hh, coarse_gru_a_bias_ih, coarse_gru_a_bias_hh)
-            
-            input = np.concatenate((feat_embed[i,:], ha))
-            hb = grucell(input, hb, coarse_gru_b_weight_ih, coarse_gru_b_weight_hh, coarse_gru_b_bias_ih, coarse_gru_b_bias_hh)
-            
-            logits_coarse = dual_fc(hb, coarse_dualfc_fc1_weight, coarse_dualfc_fc1_bias,
-                coarse_dualfc_fc2_weight, coarse_dualfc_fc2_bias, M, Qh)
-            x_c_lpc_embed = embedding(x_c_lpc + shift_band.view(M, 1), coarse_lpc_embedding_weight) # (M, K, Qh)
-            # x_c_cur = gumbel_sampling(logits_coarse, dim=-1)
-            x_c_cur = mix_sampling(logits_coarse, h=3) # (M,)
-            x_c_cur_embed = embedding(x_c_cur + shift_band, coarse_wav_embedding_weight).reshape(-1) # (M*Qe,)
-            
-            input = np.concatenate((feat_embed[i,:], x_c_cur_embed, hb))
-            hc = grucell(input, hc, fine_gru_c_weight_ih, fine_gru_c_weight_hh, fine_gru_c_bias_ih, fine_gru_c_bias_hh)
-            logits_fine, lpc_fine = dual_fc(hc, fine_dualfc_fc1_weight, fine_dualfc_fc1_bias,
-                fine_dualfc_fc2_weight, fine_dualfc_fc2_bias, fine_dualfc_fatcotr, M, K, Qh)
-            x_f_lpc_embed = embedding(x_f_lpc + shift_band.view(M, 1), fine_lpc_embedding_weight) # (M, K, Qh)
-            logits_fine_delta = (x_f_lpc_embed * lpc_fine).sum(1) # (M, Qh)
-            logits_fine = logits_fine + logits_fine_delta # (M, Qh)
-            #x_f_cur = gumbel_sampling(logits_fine, dim=-1)
-            x_f_cur = mix_sampling(logits_fine, h=2) # (M,)
-            x_f_cur_embed = embedding(x_f_cur + shift_band, fine_wav_embedding_weight).reshape(-1) # (M*Qe,)
-            
-            x_c_pre_embed, x_f_pre_embed = x_c_cur_embed, x_f_cur_embed
-            x_f_lpc[:, :-1] = x_f_lpc[:, 1:]
-            x_f_lpc[:, -1] = x_f_cur
-            
-            x_cur = x_c_cur * Qh + x_f_cur
-            x = decode_mulaw_numpy(x_cur, Q)
-            out_x_mb[:,i] = x
-        
-        return out_x_mb # (M, T)
 
 

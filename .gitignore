@@ -4,6 +4,7 @@ checkpoint/
 evaluation/
 egs/
 predictions/
+build*/
 *.pyc
 *.log
 log.*

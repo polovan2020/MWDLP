@@ -40,6 +40,8 @@ class MWDLPInterface(object):
         self.taps = model_params["taps"]
         self.beta = model_params["beta"]
         self.alpha = model_params["alpha"]
+        self.mel_gain = torch.FloatTensor(model_params["mel_gain"], device=self.device) if "mel_gain" in model_params else None
+        self.mel_bias = torch.FloatTensor(model_params["mel_bias"], device=self.device) if "mel_bias" in model_params else None
         
         # get PQMF filter
         self.pqmf = PQMF(model_params["num_band"], taps=model_params["taps"], beta=model_params["beta"])
@@ -52,33 +54,26 @@ class MWDLPInterface(object):
     def infer(self, feat):
         # feat: (T', dim)
         # padding feat
+        feat = torch.from_numpy(feat).float() # (T', dim)
         p1d = (self.feat_inspective["previous"], self.feat_inspective["future"])
         feat = torch.nn.functional.pad(feat.unsqueeze(0), (0, 0, *p1d), mode="replicate")
         feat = torch.clamp(feat, -10., 10.) # (B=1, T', dim)
+        feat = feat.to(self.device)
+        if self.mel_gain is not None and self.mel_bias is not None:
+            feat = feat * self.mel_gain + self.mel_bias
 
         # inference by torch
         x_mb = self.model.infer(feat) # (M, T)
+        x_mb = x_mb.cpu().numpy()
 
-        # pqmf synthesis
+        '''# pqmf synthesis
         x_fb = self.pqmf.synthesis(x_mb.unsqueeze(0))  # (B=1, 1, t)
         x_fb = x_fb.flatten()
 
         # de-emphasis
         x_fb_ = torch.zeros_like(x_fb)
         for i in range(1, len(x_fb)):
-            x_fb_[i] = x_fb[i-1] + x_fb_[i-1] * self.alpha
-        
-        return x_fb_
-    
-    def generate(self, feat):
-        # feat: (T', dim)
-        # padding feat
-        p1d = (self.feat_inspective["previous"], self.feat_inspective["future"])
-        feat = np.pad(feat.unsqueeze(0), (p1d, (0, 0)), mode="edge")
-        feat = np.clip(feat, -10., 10.)
-
-        # inference by numpy
-        x_mb = self.model.generate(feat) # (M, T)
+            x_fb_[i] = x_fb[i-1] + x_fb_[i-1] * self.alpha'''
         
         # pqmf synthesis by numpy
         taps, weight = self.taps, self.synthesis_filter
@@ -100,8 +95,15 @@ class MWDLPInterface(object):
         
         return x_fb_
 
+    def stat_sparsity(self):
+        mask_a = self.model.coarse_gru_a.weight_hh_l0_mask.data
+        mask_b = self.model.coarse_gru_b.weight_ih_l0_mask.data
+        pa = mask_a.sum() / (mask_a.shape[0] * mask_a.shape[1])
+        pb = mask_b.sum() / (mask_b.shape[0] * mask_b.shape[1])
+        print(f"sparsity of coarse_gru_a = {pa:.2f}, sparsity of coarse_gru_b = {pb:.2f}\n")
 
-def main():
+
+if __name__ == "__main__":
     
     import argparse
     import logging
@@ -147,6 +149,7 @@ def main():
 
     # setup model
     model = MWDLPInterface(args.ckpt_path)
+    model.stat_sparsity()
             
     # check arguments
     if (args.feats_scp is not None and args.dump_dir is not None) or \
@@ -180,7 +183,7 @@ def main():
             assert feat.shape[1] == num_mel, f"mel feature dimension is not {num_mel}: {feat.shape[1]}"
 
             start = time.time()
-            y = model.infer(torch.from_numpy(feat).float())
+            y = model.infer(feat)
             rtf = (time.time() - start) / (len(y) / sampling_rate)
             pbar.set_postfix({"RTF": rtf})
             total_rtf += rtf
@@ -191,7 +194,3 @@ def main():
 
     # report average RTF
     logging.info(f"Finished generation of {idx} utterances (RTF = {total_rtf / idx:.03f}).")
-
-
-if __name__ == "__main__":
-    main()
