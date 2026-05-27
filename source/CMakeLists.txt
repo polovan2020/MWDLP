@@ -63,20 +63,14 @@ else()
     set(CMAKE_C_FLAGS_RELEASE "${CMAKE_C_FLAGS_RELEASE} -O3 -ffast-math")
     set(CMAKE_C_FLAGS_DEBUG "${CMAKE_C_FLAGS_DEBUG} -g -O0")
 
-    # AVX/AVX2 detection
+    # AVX/AVX2 always enabled
     if(MWDLP_ENABLE_AVX)
-        include(CheckCCompilerFlag)
-        check_c_compiler_flag("-mavx2" COMPILER_SUPPORTS_AVX2)
-        check_c_compiler_flag("-mavx" COMPILER_SUPPORTS_AVX)
-        if(COMPILER_SUPPORTS_AVX2)
-            set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -mavx2 -mfma")
-        elseif(COMPILER_SUPPORTS_AVX)
-            set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -mavx")
-        endif()
+        set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -mavx2 -mfma")
     endif()
 
     # NEON detection (ARM)
     if(MWDLP_ENABLE_NEON)
+        include(CheckCCompilerFlag)
         check_c_compiler_flag("-mfpu=neon" COMPILER_SUPPORTS_NEON)
         if(COMPILER_SUPPORTS_NEON)
             set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -mfpu=neon")

@@ -346,9 +346,10 @@ class MWDLP(nn.Module):
             input = hb.unsqueeze(1) # (B=1, T=1, C)
             logits_coarse = self.coarse_dualinear(input) # (B, T, M, Qh)
             logits_coarse = logits_coarse.view(M, Qh) # (M, Qh)
-            #x_c_cur = mix_sampling(logits_coarse, dim=-1, h=3) # (M,)
-            x_c_cur = gumbel_sampling(logits_coarse, dim=-1)
-            #x_c_cur = softmax_sampling(logits_coarse, dim=-1, temperature=0.7) # (M,)
+            # x_c_cur = gumbel_sampling(logits_coarse, dim=-1) # (M,)
+            # x_c_cur = mix_sampling(logits_coarse, dim=-1, h=3) # (M,)
+            # x_c_cur = max_sampling(logits_coarse, dim=-1)
+            x_c_cur = softmax_sampling(logits_coarse, dim=-1, temperature=0.7) # (M,)
             x_c_cur_embed = self.coarse_wav_embedding(x_c_cur + shift_band).view(B, M*Qe) # (B, M*Qe)
             
             input = torch.cat((feat_embed[:,i,:], x_c_cur_embed, hb), dim=-1)
@@ -359,9 +360,10 @@ class MWDLP(nn.Module):
             x_f_lpc_embed = self.lpc_embedding(x_f_lpc + shift_band.view(M, 1)) # (M, K, Qh)
             logits_fine_delta = torch.sum(x_f_lpc_embed * lpc_fine, dim=1) # (M, Qh)
             logits_fine = logits_fine + logits_fine_delta # (M, Qh)
-            #x_f_cur = mix_sampling(logits_fine, dim=-1, h=2) # (M,)
-            x_f_cur = gumbel_sampling(logits_fine, dim=-1)
-            #x_f_cur = softmax_sampling(logits_fine, dim=-1, temperature=0.7) # (M,)
+            # x_f_cur = gumbel_sampling(logits_fine, dim=-1) # (M,)
+            # x_f_cur = mix_sampling(logits_fine, dim=-1, h=2) # (M,)
+            # x_f_cur = max_sampling(logits_fine, dim=-1)
+            x_f_cur = softmax_sampling(logits_fine, dim=-1, temperature=0.7) # (M,)
             x_f_cur_embed = self.fine_wav_embedding(x_f_cur + shift_band).view(B, M*Qe) # (B, M*Qe)
             
             # shift x

@@ -14,7 +14,7 @@ INLINE float32x4_t exp4_approx(float32x4_t x) {
   int32x4_t i;
   float32x4_t xf;
 
-  x = vmaxq_f32(vminq_f32(x, vdupq_n_f32(88.f)), vdupq_n_f32(-88.f));
+  x = vmaxq_f32(vminq_f32(x, vdupq_n_f32(50.f)), vdupq_n_f32(-50.f));
   x = vmlaq_f32(vdupq_n_f32(127.f), x, vdupq_n_f32(1.44269504f));
 
   i = vcvtq_s32_f32(x);
@@ -41,58 +41,28 @@ INLINE float celt_exp(float x) {
    return out[0];
 }
 
+/* ===== Elementwise unary ops (non-inplace + inplace pair) ===== */
+
 INLINE void vec_exp(float * RESTRICT y, const float * RESTRICT x, const int N) {
     int i;
     for (i = 0; i < N - 3; i += 4) {
-        float32x4_t X, Y;
-        X = vld1q_f32(&x[i]);
-        Y = exp4_approx(X);
+        float32x4_t X = vld1q_f32(&x[i]);
+        float32x4_t Y = exp4_approx(X);
         vst1q_f32(&y[i], Y);
     }
     for (; i < N; i++)
         y[i] = celt_exp(x[i]);
 }
 
-INLINE void softmax(float * RESTRICT y, const float * RESTRICT x, const int N, float temperature) {
+INLINE void vec_exp_inplace(float * x, const int n) {
     int i;
-    float inv_sum;
-    float32x4_t vsum;
-
-    /* y[i] = x[i] / temperature, then exp */
-    if (temperature > 0.0f && temperature != 1.0f) {
-        float inv_t = 1.0f / temperature;
-        float32x4_t vit = vdupq_n_f32(inv_t);
-        for (i = 0; i < N - 3; i += 4) {
-            float32x4_t X = vld1q_f32(&x[i]);
-            vst1q_f32(&y[i], vmulq_f32(X, vit));
-        }
-        for (; i < N; i++) y[i] = x[i] * inv_t;
-        vec_exp(y, y, N);
-    } else {
-        vec_exp(y, x, N);
+    for (i = 0; i < n - 3; i += 4) {
+        float32x4_t X = vld1q_f32(&x[i]);
+        float32x4_t Y = exp4_approx(X);
+        vst1q_f32(&x[i], Y);
     }
-
-    /* SIMD horizontal sum */
-    vsum = vdupq_n_f32(0.0f);
-    for (i = 0; i < N - 3; i += 4) {
-        vsum = vaddq_f32(vsum, vld1q_f32(&y[i]));
-    }
-    {
-        float32x2_t s = vadd_f32(vget_high_f32(vsum), vget_low_f32(vsum));
-        inv_sum = vget_lane_f32(vpadd_f32(s, s), 0);
-    }
-
-    /* Tail sum (scalar) */
-    for (; i < N; i++) inv_sum += y[i];
-    inv_sum = 1.0f / inv_sum;
-
-    /* SIMD normalize */
-    float32x4_t vis = vdupq_n_f32(inv_sum);
-    int j;
-    for (j = 0; j < N - 3; j += 4) {
-        vst1q_f32(&y[j], vmulq_f32(vld1q_f32(&y[j]), vis));
-    }
-    for (; j < N; j++) y[j] *= inv_sum;
+    for (; i < n; i++)
+        x[i] = celt_exp(x[i]);
 }
 
 INLINE void vec_tanh(float * RESTRICT y, const float * RESTRICT x, const int N) {
@@ -100,17 +70,32 @@ INLINE void vec_tanh(float * RESTRICT y, const float * RESTRICT x, const int N) 
     for (i = 0; i < N - 3; i += 4) {
         const float32x4_t two = vdupq_n_f32(2.f);
         const float32x4_t one = vdupq_n_f32(1.f);
-        float32x4_t X, Y;
-        X = vld1q_f32(&x[i]);
+        float32x4_t X = vld1q_f32(&x[i]);
         X = vmulq_f32(X, two);
-        Y = exp4_approx(X);
+        float32x4_t Y = exp4_approx(X);
         Y = vmulq_f32(vsubq_f32(Y, one), vrecpeq_f32(vaddq_f32(Y, one)));
         vst1q_f32(&y[i], Y);
     }
     for (; i < N; i++) {
-        float ex2;
-        ex2 = celt_exp(2*x[i]);
+        float ex2 = celt_exp(2*x[i]);
         y[i] = (ex2 - 1) / (ex2 + 1);
+    }
+}
+
+INLINE void vec_tanh_inplace(float * x, const int n) {
+    int i;
+    for (i = 0; i < n - 3; i += 4) {
+        const float32x4_t two = vdupq_n_f32(2.f);
+        const float32x4_t one = vdupq_n_f32(1.f);
+        float32x4_t X = vld1q_f32(&x[i]);
+        X = vmulq_f32(X, two);
+        float32x4_t Y = exp4_approx(X);
+        Y = vmulq_f32(vsubq_f32(Y, one), vrecpeq_f32(vaddq_f32(Y, one)));
+        vst1q_f32(&x[i], Y);
+    }
+    for (; i < n; i++) {
+        float ex2 = celt_exp(2*x[i]);
+        x[i] = (ex2 - 1) / (ex2 + 1);
     }
 }
 
@@ -118,25 +103,30 @@ INLINE void vec_sigmoid(float * RESTRICT y, const float * RESTRICT x, const int 
     int i;
     for (i = 0; i < N - 3; i += 4) {
         const float32x4_t one = vdupq_n_f32(1.f);
-        float32x4_t X, Y;
-        X = vld1q_f32(&x[i]);
-        Y = exp4_approx(X);
+        float32x4_t X = vld1q_f32(&x[i]);
+        float32x4_t Y = exp4_approx(X);
         Y = vmulq_f32(Y, vrecpeq_f32(vaddq_f32(Y, one)));
         vst1q_f32(&y[i], Y);
     }
     for (; i < N; i++) {
-        float ex;
-        ex = celt_exp(x[i]);
+        float ex = celt_exp(x[i]);
         y[i] = ex / (ex + 1);
     }
 }
 
-INLINE void vec_tanh_inplace(float * RESTRICT x, const int n) {
-    vec_tanh(x, x, n);
-}
-
-INLINE void vec_sigmoid_inplace(float * RESTRICT x, const int n) {
-    vec_sigmoid(x, x, n);
+INLINE void vec_sigmoid_inplace(float * x, const int n) {
+    int i;
+    for (i = 0; i < n - 3; i += 4) {
+        const float32x4_t one = vdupq_n_f32(1.f);
+        float32x4_t X = vld1q_f32(&x[i]);
+        float32x4_t Y = exp4_approx(X);
+        Y = vmulq_f32(Y, vrecpeq_f32(vaddq_f32(Y, one)));
+        vst1q_f32(&x[i], Y);
+    }
+    for (; i < n; i++) {
+        float ex = celt_exp(x[i]);
+        x[i] = ex / (ex + 1);
+    }
 }
 
 INLINE void vec_relu(float * RESTRICT y, const float * RESTRICT x, const int N) {
@@ -149,6 +139,16 @@ INLINE void vec_relu(float * RESTRICT y, const float * RESTRICT x, const int N) 
     for (; i < N; i++) y[i] = x[i] > 0.0f ? x[i] : 0.0f;
 }
 
+INLINE void vec_relu_inplace(float * x, const int n) {
+    int i;
+    float32x4_t zero = vdupq_n_f32(0.0f);
+    for (i = 0; i < n - 3; i += 4) {
+        float32x4_t X = vld1q_f32(&x[i]);
+        vst1q_f32(&x[i], vmaxq_f32(zero, X));
+    }
+    for (; i < n; i++) x[i] = x[i] > 0.0f ? x[i] : 0.0f;
+}
+
 INLINE void vec_abs(float * RESTRICT y, const float * RESTRICT x, const int N) {
     int i;
     for (i = 0; i < N - 3; i += 4) {
@@ -157,6 +157,8 @@ INLINE void vec_abs(float * RESTRICT y, const float * RESTRICT x, const int N) {
     }
     for (; i < N; i++) y[i] = fabsf(x[i]);
 }
+
+/* ===== Inplace-only ops ===== */
 
 INLINE void vec_clamp_inplace(float * RESTRICT x, float lo, float hi, int N) {
     int i;
@@ -173,6 +175,8 @@ INLINE void vec_clamp_inplace(float * RESTRICT x, float lo, float hi, int N) {
     }
 }
 
+/* ===== Type conversion ===== */
+
 INLINE void vec_i32_to_f32(float * RESTRICT y, const int * RESTRICT x, int N) {
     int i;
     for (i = 0; i < N - 3; i += 4) {
@@ -181,6 +185,8 @@ INLINE void vec_i32_to_f32(float * RESTRICT y, const int * RESTRICT x, int N) {
     }
     for (; i < N; i++) y[i] = (float)x[i];
 }
+
+/* ===== Elementwise binary ops (non-inplace + inplace pair) ===== */
 
 /* y[i] = x[i] * scale - bias  (single FMA) */
 INLINE void vec_scale_sub(float * RESTRICT y, const float * RESTRICT x, float scale, float bias, int N) {
@@ -192,6 +198,88 @@ INLINE void vec_scale_sub(float * RESTRICT y, const float * RESTRICT x, float sc
         vst1q_f32(&y[i], vmlaq_f32(vnb, X, vs));
     }
     for (; i < N; i++) y[i] = x[i] * scale - bias;
+}
+
+INLINE void vec_scale_sub_inplace(float * x, float scale, float bias, int n) {
+    int i;
+    float32x4_t vs = vdupq_n_f32(scale);
+    float32x4_t vnb = vdupq_n_f32(-bias);
+    for (i = 0; i < n - 3; i += 4) {
+        float32x4_t X = vld1q_f32(&x[i]);
+        vst1q_f32(&x[i], vmlaq_f32(vnb, X, vs));
+    }
+    for (; i < n; i++) x[i] = x[i] * scale - bias;
+}
+
+INLINE void vec_add(const float* RESTRICT a, const float* RESTRICT b, float* RESTRICT c, const int n) {
+    int i;
+    for (i = 0; i < n - 3; i += 4) {
+        float32x4_t va = vld1q_f32(&a[i]);
+        float32x4_t vb = vld1q_f32(&b[i]);
+        vst1q_f32(&c[i], vaddq_f32(va, vb));
+    }
+    for (; i < n; i++) c[i] = a[i] + b[i];
+}
+
+INLINE void vec_sub(const float* RESTRICT a, const float* RESTRICT b, float* RESTRICT c, const int n) {
+    int i;
+    for (i = 0; i < n - 3; i += 4) {
+        float32x4_t va = vld1q_f32(&a[i]);
+        float32x4_t vb = vld1q_f32(&b[i]);
+        vst1q_f32(&c[i], vsubq_f32(va, vb));
+    }
+    for (; i < n; i++) c[i] = a[i] - b[i];
+}
+
+INLINE void vec_mul(const float* RESTRICT a, const float* RESTRICT b, float* RESTRICT c, const int n) {
+    int i;
+    for (i = 0; i < n - 3; i += 4) {
+        float32x4_t va = vld1q_f32(&a[i]);
+        float32x4_t vb = vld1q_f32(&b[i]);
+        vst1q_f32(&c[i], vmulq_f32(va, vb));
+    }
+    for (; i < n; i++) c[i] = a[i] * b[i];
+}
+
+INLINE void vec_mul_inplace(const float* RESTRICT a, float* RESTRICT b, const int n) {
+    int i;
+    for (i = 0; i < n - 3; i += 4) {
+        float32x4_t va = vld1q_f32(&a[i]);
+        float32x4_t vb = vld1q_f32(&b[i]);
+        vst1q_f32(&b[i], vmulq_f32(va, vb));
+    }
+    for (; i < n; i++) b[i] *= a[i];
+}
+
+INLINE void vec_mul_add(const float* RESTRICT a, const float* RESTRICT b, const float* RESTRICT c, float* RESTRICT y, const int n) {
+    int i;
+    for (i = 0; i < n - 3; i += 4) {
+        float32x4_t va = vld1q_f32(&a[i]);
+        float32x4_t vb = vld1q_f32(&b[i]);
+        float32x4_t vc = vld1q_f32(&c[i]);
+        vst1q_f32(&y[i], vmlaq_f32(vc, va, vb));
+    }
+    for (; i < n; i++) y[i] = a[i] * b[i] + c[i];
+}
+
+INLINE void vec_scale(const float* RESTRICT a, const float scale, float* RESTRICT c, const int n) {
+    int i;
+    float32x4_t vs = vdupq_n_f32(scale);
+    for (i = 0; i < n - 3; i += 4) {
+        float32x4_t va = vld1q_f32(&a[i]);
+        vst1q_f32(&c[i], vmulq_f32(va, vs));
+    }
+    for (; i < n; i++) c[i] = a[i] * scale;
+}
+
+INLINE void vec_scale_inplace(float * x, const float scale, const int n) {
+    int i;
+    float32x4_t vs = vdupq_n_f32(scale);
+    for (i = 0; i < n - 3; i += 4) {
+        float32x4_t X = vld1q_f32(&x[i]);
+        vst1q_f32(&x[i], vmulq_f32(X, vs));
+    }
+    for (; i < n; i++) x[i] *= scale;
 }
 
 /* y[i] = copysign(mag[i], sign_src[i]) */
@@ -234,57 +322,6 @@ INLINE void vec_affine(const float * RESTRICT x, float scale, const float * REST
     for (; i < N; i++) y[i] = x[i] * scale * gamma[i] + beta[i];
 }
 
-INLINE void vec_add(const float* RESTRICT a, const float* RESTRICT b, float* RESTRICT c, const int n) {
-    int i;
-    for (i = 0; i < n - 3; i += 4) {
-        float32x4_t va = vld1q_f32(&a[i]);
-        float32x4_t vb = vld1q_f32(&b[i]);
-        vst1q_f32(&c[i], vaddq_f32(va, vb));
-    }
-    for (; i < n; i++) c[i] = a[i] + b[i];
-}
-
-INLINE void vec_sub(const float* RESTRICT a, const float* RESTRICT b, float* RESTRICT c, const int n) {
-    int i;
-    for (i = 0; i < n - 3; i += 4) {
-        float32x4_t va = vld1q_f32(&a[i]);
-        float32x4_t vb = vld1q_f32(&b[i]);
-        vst1q_f32(&c[i], vsubq_f32(va, vb));
-    }
-    for (; i < n; i++) c[i] = a[i] - b[i];
-}
-
-INLINE void vec_mul(const float* RESTRICT a, const float* RESTRICT b, float* RESTRICT c, const int n) {
-    int i;
-    for (i = 0; i < n - 3; i += 4) {
-        float32x4_t va = vld1q_f32(&a[i]);
-        float32x4_t vb = vld1q_f32(&b[i]);
-        vst1q_f32(&c[i], vmulq_f32(va, vb));
-    }
-    for (; i < n; i++) c[i] = a[i] * b[i];
-}
-
-INLINE void vec_mul_add(const float* RESTRICT a, const float* RESTRICT b, const float* RESTRICT c, float* RESTRICT y, const int n) {
-    int i;
-    for (i = 0; i < n - 3; i += 4) {
-        float32x4_t va = vld1q_f32(&a[i]);
-        float32x4_t vb = vld1q_f32(&b[i]);
-        float32x4_t vc = vld1q_f32(&c[i]);
-        vst1q_f32(&y[i], vmlaq_f32(vc, va, vb));
-    }
-    for (; i < n; i++) y[i] = a[i] * b[i] + c[i];
-}
-
-INLINE void vec_scale(const float* RESTRICT a, const float scale, float* RESTRICT c, const int n) {
-    int i;
-    float32x4_t vs = vdupq_n_f32(scale);
-    for (i = 0; i < n - 3; i += 4) {
-        float32x4_t va = vld1q_f32(&a[i]);
-        vst1q_f32(&c[i], vmulq_f32(va, vs));
-    }
-    for (; i < n; i++) c[i] = a[i] * scale;
-}
-
 INLINE void vec_set(float* RESTRICT c, const float val, const int n) {
     int i;
     float32x4_t vs = vdupq_n_f32(val);
@@ -292,6 +329,8 @@ INLINE void vec_set(float* RESTRICT c, const float val, const int n) {
         vst1q_f32(&c[i], vs);
     for (; i < n; i++) c[i] = val;
 }
+
+/* ===== Accumulation ops ===== */
 
 INLINE void vec_scaled_acc(const float* RESTRICT a, const float scale, float* RESTRICT c, const int n) {
     int i;
@@ -303,6 +342,29 @@ INLINE void vec_scaled_acc(const float* RESTRICT a, const float scale, float* RE
     }
     for (; i < n; i++) c[i] += scale * a[i];
 }
+
+INLINE void vec_mul_accum(const float* RESTRICT a, const float* RESTRICT b, float* RESTRICT c, const int n) {
+    int i;
+    for (i = 0; i < n - 3; i += 4) {
+        float32x4_t va = vld1q_f32(&a[i]);
+        float32x4_t vb = vld1q_f32(&b[i]);
+        float32x4_t vc = vld1q_f32(&c[i]);
+        vst1q_f32(&c[i], vmlaq_f32(vc, va, vb));
+    }
+    for (; i < n; i++) c[i] += a[i] * b[i];
+}
+
+INLINE void vec_accum(const float* RESTRICT a, float* RESTRICT c, const int n) {
+    int i;
+    for (i = 0; i < n - 3; i += 4) {
+        float32x4_t va = vld1q_f32(&a[i]);
+        float32x4_t vc = vld1q_f32(&c[i]);
+        vst1q_f32(&c[i], vaddq_f32(va, vc));
+    }
+    for (; i < n; i++) c[i] += a[i];
+}
+
+/* ===== Reduction ops ===== */
 
 INLINE float vec_sum(const float* RESTRICT a, const int n) {
     int i;
@@ -330,6 +392,54 @@ INLINE float vec_dot(const float* RESTRICT a, const float* RESTRICT b, const int
     for (; i < n; i++) result += a[i] * b[i];
     return result;
 }
+
+/* ===== Softmax (non-inplace + inplace pair) ===== */
+
+INLINE void softmax(float * RESTRICT y, const float * RESTRICT x, const int N) {
+    /* Find max for numerical stability: softmax(x) ≡ softmax(x - max) */
+    float max_val = x[0];
+    int i;
+    for (i = 1; i < N; i++)
+        if (x[i] > max_val) max_val = x[i];
+    /* y = exp(x - max), then normalize */
+    for (i = 0; i < N; i++)
+        y[i] = x[i] - max_val;
+    vec_exp_inplace(y, N);
+    float inv_sum = 1.0f / vec_sum(y, N);
+    vec_scale_inplace(y, inv_sum, N);
+}
+
+INLINE void softmax_inplace(float * x, const int n) {
+    int i;
+    /* Pass 0: find max for numerical stability */
+    float max_val = x[0];
+    for (i = 1; i < n; i++)
+        if (x[i] > max_val) max_val = x[i];
+
+    float32x4_t vsum = vdupq_n_f32(0.0f);
+    float sum;
+    float32x4_t vmax = vdupq_n_f32(max_val);
+    /* Pass 1: exp(x - max) + accumulate sum */
+    for (i = 0; i < n - 3; i += 4) {
+        float32x4_t X = vsubq_f32(vld1q_f32(&x[i]), vmax);
+        float32x4_t Y = exp4_approx(X);
+        vst1q_f32(&x[i], Y);
+        vsum = vaddq_f32(vsum, Y);
+    }
+    /* Horizontal sum */
+    {
+        float32x2_t s = vadd_f32(vget_high_f32(vsum), vget_low_f32(vsum));
+        sum = vget_lane_f32(vpadd_f32(s, s), 0);
+    }
+    for (; i < n; i++) {
+        x[i] = celt_exp(x[i] - max_val);
+        sum += x[i];
+    }
+    /* Pass 2: normalize */
+    vec_scale_inplace(x, 1.0f / sum, n);
+}
+
+/* ===== Matrix-vector multiply ===== */
 
 INLINE void sgemv_accum16(float * RESTRICT out, const float * RESTRICT weights, const int rows, const int cols, const int col_stride, const float * RESTRICT x) {
    int i, j;
@@ -413,6 +523,8 @@ INLINE void sparse_sgemv_accum8x4(float * RESTRICT out, const float * RESTRICT w
       vst1q_f32(&out[i * 8 + 4], y1);
    }
 }
+
+/* ===== Search ===== */
 
 /* Argmax: return index of maximum value in x[0..N-1] */
 INLINE int vec_argmax(const float * RESTRICT x, int N) {

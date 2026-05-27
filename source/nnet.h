@@ -99,7 +99,7 @@ void accum_embedding(const EmbeddingLayer *layer, float *output, int input);
 void compute_layernorm(const LayerNormLayer *layer, float *output, const float *input);
 int argmax_sampling(const float * RESTRICT x, int N);
 int gumbel_sampling(const float *logits, int N);
-int sample_from_pdf(const float *pdf, int N, float exp_boost, float pdf_floor);
+int softmax_sampling(const float *logits, int N, float temperature, float pdf_floor);
 
 /* Batch mu-law decode (SIMD) */
 void vec_decode_mulaw(float * RESTRICT x_out, const int * RESTRICT y_vals, int N, int q_levels);

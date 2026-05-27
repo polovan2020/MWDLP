@@ -52,16 +52,16 @@ static void gru_apply_gates(float *state, float *zrh, float *recur, int N, int a
    float *r = zrh, *z = &zrh[N], *h = &zrh[2*N];
 
    /* z and r gates: sigmoid(zrh + recur) */
-   vec_add(zrh, recur, zrh, 2*N);
+   vec_accum(recur, zrh, 2*N);
    vec_sigmoid_inplace(zrh, 2*N);
 
    /* h: activation(h_input + recur_h * r) */
-   vec_mul_add(r, recur + 2*N, h, h, N);
+   vec_mul_accum(r, recur + 2*N, h, N);
    compute_activation(h, h, N, activation);
 
    /* state = z * state_old + (1 - z) * h = h + z * (state - h) */
    vec_sub(state, h, recur, N);        /* recur = state - h */
-   vec_mul_add(z, recur, h, h, N);     /* h += z * (state - h) */
+   vec_mul_accum(z, recur, h, N);     /* h += z * (state - h) */
    RNN_COPY(state, h, N);
 }
 
@@ -106,12 +106,12 @@ void compute_sparse_gru(const SparseGRULayer *gru, float *state, const float *in
       /* Compute full recurrent: recur[0:3N] = b_hh + diag*state + W_hh*state */
       RNN_COPY(recur, gru->bias, 3*N);
       for (k = 0; k < 3; k++) {
-         vec_mul_add(gru->diag_weights + k*N, state, recur + k*N, recur + k*N, N);
+         vec_mul_accum(gru->diag_weights + k*N, state, recur + k*N, N);
       }
       sparse_sgemv_accum8x4(recur, gru->recurrent_weights, gru->idx, 3*N/8, N/4, state);
 
       /* z and r gates: add input+recurrent, apply sigmoid */
-      vec_add(zrh, recur, zrh, 2*N);
+      vec_accum(recur, zrh, 2*N);
       vec_sigmoid_inplace(zrh, 2*N);
 
       /* h gate (reset_after): h = activation(input_h + r*(W_hn*state + b_hn)) */
@@ -121,7 +121,7 @@ void compute_sparse_gru(const SparseGRULayer *gru, float *state, const float *in
       {
          ALIGN64 float h_recur[MAX_RNN_NEURONS];
          vec_mul(r, recur + 2*N, h_recur, N);
-         vec_add(h, h_recur, h, N);
+         vec_accum(h_recur, h, N);
       }
       compute_activation(h, h, N, gru->activation);
 
@@ -129,7 +129,7 @@ void compute_sparse_gru(const SparseGRULayer *gru, float *state, const float *in
       ALIGN64 float temp[MAX_RNN_NEURONS];
       float *z_gate = zrh + N;  /* PyTorch: update gate at [N:2N] */
       vec_sub(state, h, temp, N);
-      vec_mul_add(z_gate, temp, h, h, N);
+      vec_mul_accum(z_gate, temp, h, N);
       RNN_COPY(state, h, N);
       return;
    }
@@ -137,7 +137,7 @@ void compute_sparse_gru(const SparseGRULayer *gru, float *state, const float *in
    /* Standard GRU */
    RNN_COPY(recur, gru->bias, 3*N);
    for (k = 0; k < 3; k++) {
-      vec_mul_add(gru->diag_weights + k*N, state, recur + k*N, recur + k*N, N);
+      vec_mul_accum(gru->diag_weights + k*N, state, recur + k*N, N);
    }
    sparse_sgemv_accum8x4(recur, gru->recurrent_weights, gru->idx,
       3*N/8, N/4, state);
@@ -167,7 +167,7 @@ void compute_gru_recurrent(const GRULayer *gru, float *state, float *zrh) {
       /* z and r gates: standard computation */
       RNN_COPY(recur_zr, gru->bias + 3*N, 2*N);
       sgemv_accum16(recur_zr, gru->recurrent_weights, 2*N, N, stride, state);
-      vec_add(zrh, recur_zr, zrh, 2*N);
+      vec_accum(recur_zr, zrh, 2*N);
       vec_sigmoid_inplace(zrh, 2*N);
 
       /* h gate (reset_after): h = activation(input_h + r*(W_hn*state + b_hn))
@@ -175,16 +175,18 @@ void compute_gru_recurrent(const GRULayer *gru, float *state, float *zrh) {
       float *r = zrh;         /* reset gate at [0:N] */
       float *h = zrh + 2*N;   /* h at [2N:3N] */
       RNN_COPY(h_recur, gru->bias + 3*N + 2*N, N);
-      sgemv_accum16(h_recur, gru->recurrent_weights + 2*N * stride, N, N, stride, state);
-      vec_mul(r, h_recur, h_recur, N);
-      vec_add(h, h_recur, h, N);
+      /* Offset by 2*N rows (not 2*N*stride columns): weights are (N cols) × (3N rows) column-major,
+       * total size 3N². To reach row 2N in the first column: offset = 2N. */
+      sgemv_accum16(h_recur, gru->recurrent_weights + 2*N, N, N, stride, state);
+      vec_mul_inplace(r, h_recur, N);
+      vec_accum(h_recur, h, N);
       compute_activation(h, h, N, gru->activation);
 
       /* State update: state' = (1-z)*h + z*state = h + z*(state - h) */
       ALIGN64 float temp[MAX_RNN_NEURONS];
       float *z_gate = zrh + N;  /* update gate at [N:2N] */
       vec_sub(state, h, temp, N);
-      vec_mul_add(z_gate, temp, h, h, N);
+      vec_mul_accum(z_gate, temp, h, N);
       RNN_COPY(state, h, N);
       return;
    }
@@ -236,7 +238,7 @@ void compute_embedding(const EmbeddingLayer *layer, float *output, int input) {
 }
 
 void accum_embedding(const EmbeddingLayer *layer, float *output, int input) {
-   vec_add(output, &layer->embedding_weights[input * layer->dim], output, layer->dim);
+   vec_accum(&layer->embedding_weights[input * layer->dim], output, layer->dim);
 }
 
 /* ===== LayerNorm ===== */
@@ -251,7 +253,7 @@ void compute_layernorm(const LayerNormLayer *layer, float *output, const float *
    /* var = sum((input - mean)^2) / N */
    ALIGN64 float diff[MAX_CONV_INPUT > PAD16(MAX_RNN_NEURONS) ? MAX_CONV_INPUT : PAD16(MAX_RNN_NEURONS)];
    vec_sub_scalar(diff, input, mean, N);
-   float var = vec_dot(diff, diff, PAD16(N)) * inv_N;
+   float var = vec_dot(diff, diff, N) * inv_N;
    float inv_std = 1.0f / sqrtf(var + layer->eps);
 
    /* output = (input - mean) * inv_std * gamma + beta */
@@ -276,31 +278,31 @@ int gumbel_sampling(const float *logits, int N) {
     idx -= N;
     if (idx < 0) idx = 0;
     vec_add(logits, &gumbel_noise_table[idx], gumbel, N);
-    return argmax_sampling(gumbel, N);
+    return vec_argmax(gumbel, N);
 }
 
-/* ===== Sampling from PDF ===== */
+/* ===== Sampling from Logits ===== */
 
-int sample_from_pdf(const float *pdf, int N, float exp_boost, float pdf_floor) {
+int softmax_sampling(const float *logits, int N, float temperature, float pdf_floor) {
     int i;
     float r;
-    ALIGN64 float tmp[PAD16(QH)];
+    ALIGN64 float pdf[PAD16(QH)];
     if (N > QH) N = QH;
 
-    /* Boost + softmax (in-place, already normalized) */
-    vec_scale(pdf, 1.f + exp_boost, tmp, N);
-    softmax(tmp, tmp, N, 1.0f);
+    /* Softmax with temperature: pdf = softmax(logits / temperature) */
+    vec_scale(logits, 1.0f / temperature, pdf, N);
+    softmax_inplace(pdf, N);
 
     /* Convert to CDF while subtracting floor */
-    tmp[0] = MAX(0, tmp[0] - pdf_floor);
+    pdf[0] = MAX(0, pdf[0] - pdf_floor);
     for (i = 1; i < N; i++) {
-        tmp[i] = tmp[i-1] + MAX(0, tmp[i] - pdf_floor);
+        pdf[i] = pdf[i-1] + MAX(0, pdf[i] - pdf_floor);
     }
 
     /* Sample from CDF */
-    r = tmp[N-1] * ((float)rand() / RAND_MAX);
+    r = pdf[N-1] * ((float)rand() / RAND_MAX);
     for (i = 0; i < N-1; i++) {
-        if (r < tmp[i]) return i;
+        if (r < pdf[i]) return i;
     }
     return N-1;
 }
@@ -317,17 +319,17 @@ void vec_decode_mulaw(float * RESTRICT x_out, const int * RESTRICT y_vals, int N
 
     /* Step 1: int→float, then fx = fx * two_over_mu - 1 */
     vec_i32_to_f32(fx, y_vals, N);
-    vec_scale_sub(fx, fx, two_over_mu, 1.0f, N);
+    vec_scale_sub_inplace(fx, two_over_mu, 1.0f, N);
 
     /* Step 2: |fx| */
     vec_abs(temp, fx, N);
 
     /* Step 3: exp(|fx| * scale) */
-    vec_scale(temp, scale_, temp, N);
-    vec_exp(temp, temp, N);
+    vec_scale_inplace(temp, scale_, N);
+    vec_exp_inplace(temp, N);
 
     /* Step 4: (exp-1)/mu = exp*inv_mu - inv_mu, then copysign(fx) */
-    vec_scale_sub(temp, temp, inv_mu, inv_mu, N);
+    vec_scale_sub_inplace(temp, inv_mu, inv_mu, N);
     vec_copysign(x_out, temp, fx, N);
 
     /* Step 5: clamp */

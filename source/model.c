@@ -11,8 +11,11 @@
 #include "arch.h"
 #include "model.h"
 #include "mwdlp.h"
+#include "git_version.h"
 #include "nnet.h"
 #include "nnet_data.h"
+#include <math.h>
+#include <stdio.h>
 
 #ifdef __AVX__
 #include "vec_avx.h"
@@ -22,8 +25,8 @@
 #include "vec_scalar.h"
 #endif
 
-#include <stdio.h>
 #include <stdlib.h>
+
 
 /* ===== Helpers ===== */
 
@@ -73,7 +76,7 @@ static void compute_feat_embed(
     /* Residual: fa += feat_in at center of window (offset FEAT_INSPECTIVE_PREV) */
     {
         const float *center = &feat_in_ring[((ring_pos + FEAT_INSPECTIVE_PREV) % FEAT_CONV_KERNEL_SIZE) * FEAT_CHANNELS];
-        for (int i = 0; i < FEAT_CHANNELS; i++) fa[i] += center[i];
+        vec_accum(center, fa, FEAT_CHANNELS);
     }
 
     /* GLU: glu = fa * sigmoid(fb) */
@@ -87,63 +90,169 @@ static void compute_feat_embed(
     compute_layernorm(&feat_layernorm_layer, feat_embed_out, embed_out);
 }
 
-/* ===== PQMF synthesis for one frame ===== */
-
-static void pqmf_synthesis_frame(
-    const float *subband_data,  /* (NUM_BAND, REPEAT_FACTOR) mu-law decoded float */
-    float *pqmf_up_hist,
-    float *up_buf,
-    const float *synthesis_filter,
+/* ===== Streaming PQMF synthesis for one frame (1-frame look-ahead) =====
+ *
+ * Matches batch PQMF exactly by introducing 1-frame delay:
+ * - Frame N is computed but not emitted immediately
+ * - When frame N+1 arrives, frame N's tail (last half_pad output samples)
+ *   is recomputed using N+1's upsampled data as right context
+ * - Then frame N's complete output is emitted
+ *
+ * This is equivalent to overlap-save: the "save" portion is the previous
+ * frame's up_buf, and the "overlap" portion is recalculated with real data
+ * from the current frame instead of zero-padding.
+ *
+ * x_mb_frame: (REPEAT_FACTOR * NUM_BAND,) sample-major layout
+ * output: (REPEAT_FACTOR * NUM_BAND,) audio output
+ *
+ * Returns: number of audio samples written (0 for first frame, up_len otherwise)
+ */
+static int pqmf_synthesis_frame(
+    MWDLPContext *ctx,
+    const float *x_mb_frame,
     float *output)
 {
     int M = PQMF_SUBBANDS;
     int half_pad = PQMF_TAPS / 2;
-    int num_samples = REPEAT_FACTOR;
-    int up_len = num_samples * M;
+    int filter_len = PQMF_FILTER_LEN;
     int BP = PQMF_BANDS_PAD;
+    int frame_samples = REPEAT_FACTOR;
+    int up_len = frame_samples * M;
     int total_up = half_pad + up_len + half_pad;
 
-    /* Clear up_buf */
+    float *up_buf = ctx->pqmf_up_buf;
     RNN_CLEAR(up_buf, total_up * BP);
 
-    /* Copy history (left padding) */
-    for (int p = 0; p < half_pad; p++) {
-        RNN_COPY(&up_buf[p * BP], &pqmf_up_hist[p * BP], BP);
-    }
+    /* Copy history from previous frame */
+    RNN_COPY(up_buf, ctx->pqmf_up_hist, half_pad * BP);
 
-    /* Upsample: insert M-1 zeros between samples, multiply by M */
-    for (int i = 0; i < num_samples; i++) {
-        vec_scale(&subband_data[i * M], (float)M, &up_buf[(half_pad + i * M) * BP], M);
-    }
-
-    /* Save tail for next call */
-    for (int p = 0; p < half_pad; p++) {
-        RNN_COPY(&pqmf_up_hist[p * BP], &up_buf[(up_len + p) * BP], BP);
-    }
-
-    /* Convolve with synthesis filter */
-    int filter_len = PQMF_FILTER_LEN;
-    for (int i = 0; i < up_len; i++) {
-        float sum = 0.0f;
-        for (int k = 0; k < filter_len; k++) {
-            sum += vec_dot(&synthesis_filter[k * BP], &up_buf[(i + k) * BP], BP);
+    /* Upsample current frame: insert M-1 zeros, multiply by M */
+    for (int s = 0; s < frame_samples; s++) {
+        for (int b = 0; b < M; b++) {
+            up_buf[(half_pad + s * M) * BP + b] = x_mb_frame[s * NUM_BAND + b] * (float)M;
         }
-        output[i] = sum;
     }
+
+    /* Save tail for next frame */
+    RNN_COPY(ctx->pqmf_up_hist, up_buf + (half_pad + up_len - half_pad) * BP, half_pad * BP);
+
+    /* Convolve with synthesis filter → current frame's PQMF raw output
+     * SIMD-optimized: inner band loop (BP=8) maps to AVX _mm256_fmadd_ps */
+    ALIGN64 float cur_out[PAD16(REPEAT_FACTOR * PQMF_SUBBANDS)];
+    for (int i = 0; i < up_len; i++) {
+        cur_out[i] = vec_dot(&pqmf_synthesis_filter[0], &up_buf[i * BP], BP);
+        for (int k = 1; k < filter_len; k++) {
+            cur_out[i] += vec_dot(&pqmf_synthesis_filter[k * BP], &up_buf[(i + k) * BP], BP);
+        }
+    }
+
+    int out_samples = 0;
+
+    if (ctx->pqmf_has_prev) {
+        /* Recompute previous frame's tail (last half_pad output samples) using
+         * current frame's upsampled data as the right context.
+         *
+         * In the previous frame's coordinate system, the upsampled buffer was:
+         *   [0, half_pad) = history
+         *   [half_pad, half_pad+up_len) = frame data
+         *   [half_pad+up_len, total_up) = zero padding
+         *
+         * For output index i in [up_len-half_pad, up_len-1], the convolution
+         * accesses up_buf[i+k] for k in [0, filter_len).
+         * When i+k >= half_pad+up_len, we need the next frame's data.
+         *
+         * The next frame's data (current frame) provides these values:
+         *   current up_buf[0 .. half_pad-1] = history = prev tail (already correct)
+         *   current up_buf[half_pad .. half_pad+X] = current frame's first data
+         *
+         * We saved the previous frame's ENTIRE up_buf in pqmf_prev_up_tail.
+         * We build a combined buffer for the recomputation region.
+         */
+        float *prev_ub = ctx->pqmf_prev_up_tail;
+
+        /* Recompute tail: for each output index i = up_len - half_pad + j
+         *
+         * The up_buf layout matches the BATCH upsampled buffer for the
+         * current frame's range. But in batch mode, positions beyond
+         * up_len belong to the next frame's data, not zero-padding.
+         *
+         * Mapping from batch upsampled position to streaming buffers:
+         *   pos < up_len: prev frame's up_buf[pos] (frame 0 data)
+         *   pos >= up_len: current frame's up_buf[pos - up_len]
+         *     (pos - up_len maps: batch[up_len] → stream[0]=history,
+         *      batch[up_len+half_pad] → stream[half_pad]=frame1 data start)
+         */
+        for (int j = 0; j < half_pad; j++) {
+            int i = up_len - half_pad + j;
+            /* Build combined upsampled buffer for this output position:
+             * For each filter tap k, position pos = i + k in batch coordinates.
+             * pos < up_len: from prev frame (prev_ub[pos*BP..])
+             * pos >= up_len: from current frame (up_buf[(pos-up_len)*BP..])
+             * Since pos increases monotonically with k, find the transition point
+             * and use vec_dot on each contiguous segment. */
+            float sum = 0.0f;
+            for (int k = 0; k < filter_len; k++) {
+                int pos = i + k;
+                const float *src = (pos < up_len) ? &prev_ub[pos * BP] : &up_buf[(pos - up_len) * BP];
+                sum += vec_dot(&pqmf_synthesis_filter[k * BP], src, BP);
+            }
+            ctx->pqmf_prev_out[i] = sum;
+        }
+
+        /* Emit previous frame's complete output */
+        RNN_COPY(output, ctx->pqmf_prev_out, up_len);
+        out_samples = up_len;
+    }
+
+    /* Buffer current frame's output and up_buf for next call */
+    RNN_COPY(ctx->pqmf_prev_out, cur_out, up_len);
+    RNN_COPY(ctx->pqmf_prev_up_tail, up_buf, total_up * BP);
+    ctx->pqmf_has_prev = 1;
+
+    return out_samples;
 }
 
-/* ===== De-emphasis with 1-sample delay (matching Python) ===== */
-static void apply_deemphasis(float *data, int N, MWDLPContext* ctx)
+/* ===== Flush PQMF: emit last buffered frame (with zero right context) =====
+ *
+ * When no more frames are coming, the last buffered frame's tail was computed
+ * with zero padding — which is exactly correct (matches batch mode's tail).
+ * So we just emit the buffered output as-is.
+ *
+ * Returns: number of audio samples written (up_len or 0)
+ */
+static int pqmf_flush_output(MWDLPContext *ctx, float *output)
 {
-    ALIGN64 float raw[PAD16(REPEAT_FACTOR * NUM_BAND)];
-    RNN_COPY(raw, data, N);
-    data[0] = ctx->deemph_last_x + ctx->deemph_state * PREEMPH;
-    ctx->deemph_state = data[0];
-    for (int i = 1; i < N; i++) {
-        data[i] = raw[i - 1] + ctx->deemph_state * PREEMPH;
-        ctx->deemph_state = data[i];
+    if (!ctx->pqmf_has_prev) return 0;
+
+    int up_len = REPEAT_FACTOR * PQMF_SUBBANDS;
+    RNN_COPY(output, ctx->pqmf_prev_out, up_len);
+    ctx->pqmf_has_prev = 0;
+
+    return up_len;
+}
+
+/* ===== Streaming de-emphasis for one frame =====
+ *
+ * De-emphasis: y[n] = x[n-1] + alpha * y[n-1]
+ * Uses deemph_state (last y) and deemph_last_x (last raw x) for continuity.
+ */
+static void apply_deemphasis_frame(
+    MWDLPContext *ctx,
+    float *data,
+    int N)
+{
+    float y_prev = ctx->deemph_state;
+    float x_prev = ctx->deemph_last_x;
+
+    for (int i = 0; i < N; i++) {
+        float y = x_prev + PREEMPH * y_prev;
+        x_prev = data[i];
+        data[i] = y;
+        y_prev = y;
     }
-    ctx->deemph_last_x = raw[N - 1];
+
+    ctx->deemph_state = y_prev;
+    ctx->deemph_last_x = x_prev;
 }
 
 /* ===== Process one autoregressive sample step =====
@@ -154,7 +263,7 @@ static void apply_deemphasis(float *data, int N, MWDLPContext* ctx)
 static void process_one_sample(
     MWDLPContext *ctx,
     int sampling_method,
-    float *x_mb_float_out)  /* output: (NUM_BAND,) decoded float subband samples */
+    int *x_mb_int_out)  /* output: (NUM_BAND,) mu-law integers = x_c * QH + x_f */
 {
     int b, k;
 
@@ -192,17 +301,19 @@ static void process_one_sample(
     /* === Coarse DuaLinear: hb → logits_coarse → x_c_cur === */
     ALIGN64 float coarse_fc1_out[PAD16(COARSE_DUAL_FC1_OUT)];
     compute_dense(&coarse_dualinear_fc1_layer, coarse_fc1_out, ctx->gru_b_state);
-    for (int i = 0; i < COARSE_DUAL_FC1_OUT; i++) coarse_fc1_out[i] = MAX(0, coarse_fc1_out[i]);
+    vec_relu_inplace(coarse_fc1_out, COARSE_DUAL_FC1_OUT);
 
     int x_c_cur[NUM_BAND];
     for (b = 0; b < NUM_BAND; b++) {
         ALIGN64 float band_out[PAD16(QH)];
         compute_dense(&coarse_dualinear_fc2_layer, band_out, &coarse_fc1_out[b * QH]);
 
-        if (sampling_method == 0 || sampling_method == 2) {
+        if (sampling_method == 1) {
             x_c_cur[b] = argmax_sampling(band_out, QH);
+        } else if (sampling_method == 2) {
+            x_c_cur[b] = gumbel_sampling(band_out, QH);
         } else {
-            x_c_cur[b] = sample_from_pdf(band_out, QH, 0.0f, 0.02f);
+            x_c_cur[b] = softmax_sampling(band_out, QH, 0.7f, 0.002f);
         }
     }
 
@@ -235,7 +346,7 @@ static void process_one_sample(
     /* === Fine DualFC: hc → logits_fine + LPC delta → x_f_cur === */
     ALIGN64 float fine_fc1_out[PAD16(FINE_FC1_OUT)];
     compute_dense(&fine_dualfc_fc1_layer, fine_fc1_out, ctx->gru_c_state);
-    for (int i = 0; i < FINE_FC1_OUT; i++) fine_fc1_out[i] = MAX(0, fine_fc1_out[i]);
+    vec_relu_inplace(fine_fc1_out, FINE_FC1_OUT);
 
     int x_f_cur[NUM_BAND];
     for (b = 0; b < NUM_BAND; b++) {
@@ -252,7 +363,8 @@ static void process_one_sample(
             ALIGN64 float tanh_x0[PAD16(QH * 2)];
             vec_tanh(tanh_x0, fc2_out, QH * 2);
             vec_mul(tanh_x0, fine_dualfc_factor, logits_fine, QH);
-            for (int i = 0; i < QH; i++) logits_fine[i] += tanh_x0[QH + i] * fine_dualfc_factor[QH + i];
+            /* Add second half: logits_fine += tanh_x0[QH:] * factor[QH:] */
+            vec_mul_accum(&tanh_x0[QH], &fine_dualfc_factor[QH], logits_fine, QH);
         }
 
         /* lpc = tanh(x1) * exp(x2) */
@@ -260,9 +372,7 @@ static void process_one_sample(
             ALIGN64 float tanh_x1[PAD16(NUM_LPC)];
             ALIGN64 float exp_x2[PAD16(NUM_LPC)];
             vec_tanh(tanh_x1, &fc2_out[QH * 2], NUM_LPC);
-            for (k = 0; k < NUM_LPC; k++) {
-                exp_x2[k] = celt_exp(fc2_out[QH * 2 + NUM_LPC + k]);
-            }
+            vec_exp(exp_x2, &fc2_out[QH * 2 + NUM_LPC], NUM_LPC);
             vec_mul(tanh_x1, exp_x2, lpc_fine, NUM_LPC);
         }
 
@@ -277,13 +387,15 @@ static void process_one_sample(
             }
         }
 
-        for (int i = 0; i < QH; i++) logits_fine[i] += logits_delta[i];
+        vec_accum(logits_delta, logits_fine, QH);
 
         /* Sample fine */
-        if (sampling_method == 0 || sampling_method == 2) {
+        if (sampling_method == 1) {
             x_f_cur[b] = argmax_sampling(logits_fine, QH);
+        } else if (sampling_method == 3) {
+            x_f_cur[b] = softmax_sampling(logits_fine, QH, 0.7f, 0.002f);
         } else {
-            x_f_cur[b] = sample_from_pdf(logits_fine, QH, 0.0f, 0.002f);
+            x_f_cur[b] = gumbel_sampling(logits_fine, QH);
         }
 
         ctx->x_f_prev[b] = x_f_cur[b];
@@ -295,12 +407,10 @@ static void process_one_sample(
         ctx->x_f_lpc[b * NUM_LPC + NUM_LPC - 1] = x_f_cur[b];
     }
 
-    /* Mu-law decode: x_mb = x_c_cur * QH + x_f_cur → float */
-    int x_mb_int[NUM_BAND];
+    /* Mu-law combine: x_mb = x_c_cur * QH + x_f_cur (returned as int, decoded later in batch) */
     for (b = 0; b < NUM_BAND; b++) {
-        x_mb_int[b] = x_c_cur[b] * QH + x_f_cur[b];
+        x_mb_int_out[b] = x_c_cur[b] * QH + x_f_cur[b];
     }
-    vec_decode_mulaw(x_mb_float_out, x_mb_int, NUM_BAND, Q);
 }
 
 /* ===== Internal: process one mel frame through auxiliary network + AR loop =====
@@ -341,28 +451,25 @@ static int process_frame_internal(
     compute_dense(&gru_b_dense_feat_layer, ctx->gru_b_feat_proj, ctx->feat_embed_cur);
     compute_dense(&gru_c_dense_feat_layer, ctx->gru_c_feat_proj, ctx->feat_embed_cur);
 
-    /* Step 5: Autoregressive loop for REPEAT_FACTOR samples */
-
-    for (int s = 0; s < REPEAT_FACTOR; s++) {
-        ALIGN64 float x_mb_float[PAD16(NUM_BAND)];
-        process_one_sample(ctx, sampling_method, x_mb_float);
-
-        /* Store decoded subband samples (interleaved: band0_s, band1_s, ... bandM_s) */
-        for (int b = 0; b < NUM_BAND; b++) {
-            ctx->x_mb_frame[b * REPEAT_FACTOR + s] = x_mb_float[b];
-        }
+    /* Step 5: Autoregressive loop for REPEAT_FACTOR samples
+     * Collect mu-law integers, batch-decode to float before PQMF. */
+    int x_mb_int_all[REPEAT_FACTOR * NUM_BAND];
+    int s;
+    for (s = 0; s < REPEAT_FACTOR; s++) {
+        process_one_sample(ctx, sampling_method, &x_mb_int_all[s * NUM_BAND]);
     }
 
-    /* Step 6: PQMF synthesis */
-    /* x_mb_frame layout: (NUM_BAND, REPEAT_FACTOR) - band-major */
-    pqmf_synthesis_frame(ctx->x_mb_frame, ctx->pqmf_up_hist, ctx->pqmf_up_buf,
-                         ctx->synthesis_filter, output);
+    /* Batch mu-law decode all samples at once (better SIMD utilization) */
+    vec_decode_mulaw(ctx->x_mb_frame, x_mb_int_all, REPEAT_FACTOR * NUM_BAND, Q);
 
-    /* Step 7: De-emphasis */
-    int out_len = REPEAT_FACTOR * NUM_BAND;
-    apply_deemphasis(output, out_len, ctx);
+    /* Step 6: Streaming PQMF synthesis (1-frame look-ahead) + de-emphasis */
+    int pqmf_samples = pqmf_synthesis_frame(ctx, ctx->x_mb_frame, output);
 
-    return out_len;
+    if (pqmf_samples > 0) {
+        apply_deemphasis_frame(ctx, output, pqmf_samples);
+    }
+
+    return pqmf_samples;
 }
 
 /* ===== Create / Free ===== */
@@ -407,6 +514,14 @@ MWDLPContext* mwdlp_create(void) {
     /* Subband output */
     ctx->x_mb_frame = alloc_buf(NUM_BAND * REPEAT_FACTOR);
 
+    /* PQMF look-ahead buffers */
+    ctx->pqmf_prev_out = alloc_buf(REPEAT_FACTOR * PQMF_SUBBANDS);
+    {
+        int total_up = (PQMF_TAPS / 2) + REPEAT_FACTOR * PQMF_SUBBANDS + (PQMF_TAPS / 2);
+        ctx->pqmf_prev_up_tail = alloc_buf(total_up * PQMF_BANDS_PAD);
+    }
+    ctx->pqmf_has_prev = 0;
+
     if (!ctx->gru_a_state || !ctx->gru_b_state || !ctx->gru_c_state ||
         !ctx->coarse_embed || !ctx->x_c_prev || !ctx->x_f_prev ||
         !ctx->x_f_lpc || !ctx->synthesis_filter ||
@@ -414,7 +529,7 @@ MWDLPContext* mwdlp_create(void) {
         !ctx->feat_in_ring || !ctx->mel_ring ||
         !ctx->feat_embed_cur ||
         !ctx->gru_a_feat_proj || !ctx->gru_b_feat_proj || !ctx->gru_c_feat_proj ||
-        !ctx->x_mb_frame) {
+        !ctx->x_mb_frame || !ctx->pqmf_prev_out || !ctx->pqmf_prev_up_tail) {
         mwdlp_free(ctx);
         return NULL;
     }
@@ -444,11 +559,22 @@ void mwdlp_free(MWDLPContext* ctx) {
     ALIGNED_FREE(ctx->gru_b_feat_proj);
     ALIGNED_FREE(ctx->gru_c_feat_proj);
     ALIGNED_FREE(ctx->x_mb_frame);
+    ALIGNED_FREE(ctx->pqmf_prev_out);
+    ALIGNED_FREE(ctx->pqmf_prev_up_tail);
     ALIGNED_FREE(ctx);
 }
 
-const char* mwdlp_version(void) {
-    return MWDLP_VERSION;
+const char* mwdlp_full_version(void) {
+    static char full_version[256];
+    if (full_version[0] == '\0') {
+        snprintf(full_version, sizeof(full_version),
+                 "%s (%s, %s, %s)",
+                 MWDLP_VERSION,
+                 MWDLP_GIT_COMMIT,
+                 MWDLP_GIT_BRANCH,
+                 MWDLP_GIT_DATE);
+    }
+    return full_version;
 }
 
 /* ===== Reset context for new utterance =====
@@ -490,6 +616,7 @@ void mwdlp_reset(MWDLPContext* ctx, const float* init_frame) {
 
     ctx->deemph_state = 0.0f;
     ctx->deemph_last_x = 0.0f;
+    ctx->pqmf_has_prev = 0;
 
     /* Reset streaming state */
     ctx->feat_in_ring_pos = 0;
@@ -551,7 +678,7 @@ MWDLP_API int mwdlp_synthesize_frame(MWDLPContext* ctx,
     return process_frame_internal(ctx, norm_frame, output, sampling_method);
 }
 
-/* ===== Flush: drain remaining output ===== */
+/* ===== Flush: process remaining frames with replicate padding ===== */
 
 MWDLP_API int mwdlp_flush(MWDLPContext* ctx,
                            float* output,
@@ -559,10 +686,9 @@ MWDLP_API int mwdlp_flush(MWDLPContext* ctx,
 {
     if (!ctx) return -1;
 
-    int total = 0;
+    int total_audio = 0;
 
-    /* Pad FEAT_INSPECTIVE_FUTURE frames using the last mel frame (replicate) */
-    /* We use the last feat_in frame as the replicate source */
+    /* Pad FEAT_INSPECTIVE_FUTURE frames using the last feat_in (replicate) */
     ALIGN64 float last_feat_in[PAD16(FEAT_CHANNELS)];
     int last_pos = (ctx->feat_in_ring_pos + FEAT_CONV_KERNEL_SIZE - 1) % FEAT_CONV_KERNEL_SIZE;
     RNN_COPY(last_feat_in, &ctx->feat_in_ring[last_pos * FEAT_CHANNELS], FEAT_CHANNELS);
@@ -582,23 +708,27 @@ MWDLP_API int mwdlp_flush(MWDLPContext* ctx,
             compute_dense(&gru_b_dense_feat_layer, ctx->gru_b_feat_proj, ctx->feat_embed_cur);
             compute_dense(&gru_c_dense_feat_layer, ctx->gru_c_feat_proj, ctx->feat_embed_cur);
 
-            ALIGN64 float frame_output[REPEAT_FACTOR * NUM_BAND];
+            int x_mb_int_all[REPEAT_FACTOR * NUM_BAND];
             for (int s = 0; s < REPEAT_FACTOR; s++) {
-                ALIGN64 float x_mb_float[PAD16(NUM_BAND)];
-                process_one_sample(ctx, sampling_method, x_mb_float);
-                for (int b = 0; b < NUM_BAND; b++) {
-                    ctx->x_mb_frame[b * REPEAT_FACTOR + s] = x_mb_float[b];
-                }
+                process_one_sample(ctx, sampling_method, &x_mb_int_all[s * NUM_BAND]);
             }
+            vec_decode_mulaw(ctx->x_mb_frame, x_mb_int_all, REPEAT_FACTOR * NUM_BAND, Q);
 
-            pqmf_synthesis_frame(ctx->x_mb_frame, ctx->pqmf_up_hist, ctx->pqmf_up_buf,
-                                 ctx->synthesis_filter, frame_output);
-            int out_len = REPEAT_FACTOR * NUM_BAND;
-            apply_deemphasis(frame_output, out_len, ctx);
-            RNN_COPY(output + total, frame_output, out_len);
-            total += out_len;
+            /* Streaming PQMF (1-frame look-ahead: may emit prev frame) */
+            int n = pqmf_synthesis_frame(ctx, ctx->x_mb_frame, output + total_audio);
+            if (n > 0) {
+                apply_deemphasis_frame(ctx, output + total_audio, n);
+                total_audio += n;
+            }
         }
     }
 
-    return total;
+    /* Flush PQMF: emit the last buffered frame */
+    int n = pqmf_flush_output(ctx, output + total_audio);
+    if (n > 0) {
+        apply_deemphasis_frame(ctx, output + total_audio, n);
+        total_audio += n;
+    }
+
+    return total_audio;
 }

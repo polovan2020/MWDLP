@@ -8,6 +8,7 @@
 
 #include "arch.h"
 #include <immintrin.h>
+#include <math.h>
 
 #if defined(__cplusplus)
 extern "C" {
@@ -81,61 +82,28 @@ INLINE float celt_exp(float x) {
    return out[0];
 }
 
+/* ===== Elementwise unary ops (non-inplace + inplace pair) ===== */
+
 INLINE void vec_exp(float * RESTRICT y, const float * RESTRICT x, const int N) {
     int i;
     for (i = 0; i < N - 7; i += 8) {
-        __m256 X, Y;
-        X = _mm256_load_ps(&x[i]);
-        Y = exp8_approx(X);
+        __m256 X = _mm256_load_ps(&x[i]);
+        __m256 Y = exp8_approx(X);
         _mm256_store_ps(&y[i], Y);
     }
     for (; i < N; i++)
         y[i] = celt_exp(x[i]);
 }
 
-INLINE void softmax(float * RESTRICT y, const float * RESTRICT x, const int N, float temperature) {
+INLINE void vec_exp_inplace(float * x, const int n) {
     int i;
-    float inv_sum;
-    __m256 vsum;
-
-    /* y[i] = x[i] / temperature, then exp */
-    if (temperature > 0.0f && temperature != 1.0f) {
-        float inv_t = 1.0f / temperature;
-        __m256 vit = _mm256_set1_ps(inv_t);
-        for (i = 0; i < N - 7; i += 8) {
-            __m256 X = _mm256_load_ps(&x[i]);
-            _mm256_store_ps(&y[i], _mm256_mul_ps(X, vit));
-        }
-        for (; i < N; i++) y[i] = x[i] * inv_t;
-        vec_exp(y, y, N);
-    } else {
-        vec_exp(y, x, N);
+    for (i = 0; i < n - 7; i += 8) {
+        __m256 X = _mm256_load_ps(&x[i]);
+        __m256 Y = exp8_approx(X);
+        _mm256_store_ps(&x[i], Y);
     }
-
-    /* SIMD horizontal sum */
-    vsum = _mm256_setzero_ps();
-    for (i = 0; i < N - 7; i += 8) {
-        vsum = _mm256_add_ps(vsum, _mm256_load_ps(&y[i]));
-    }
-    {
-        __m256 vhi = _mm256_permute2f128_ps(vsum, vsum, 1);
-        vsum = _mm256_add_ps(vsum, vhi);
-        vsum = _mm256_hadd_ps(vsum, vsum);
-        vsum = _mm256_hadd_ps(vsum, vsum);
-    }
-    inv_sum = 1.0f / _mm256_cvtss_f32(vsum);
-
-    /* Tail sum (scalar) */
-    for (; i < N; i++) inv_sum += y[i];
-    inv_sum = 1.0f / inv_sum;
-
-    /* SIMD normalize */
-    __m256 vis = _mm256_set1_ps(inv_sum);
-    int j;
-    for (j = 0; j < N - 7; j += 8) {
-        _mm256_store_ps(&y[j], _mm256_mul_ps(_mm256_load_ps(&y[j]), vis));
-    }
-    for (; j < N; j++) y[j] *= inv_sum;
+    for (; i < n; i++)
+        x[i] = celt_exp(x[i]);
 }
 
 INLINE void vec_tanh(float * RESTRICT y, const float * RESTRICT x, const int N) {
@@ -143,17 +111,32 @@ INLINE void vec_tanh(float * RESTRICT y, const float * RESTRICT x, const int N) 
     for (i = 0; i < N - 7; i += 8) {
         const __m256 two = _mm256_set1_ps(2.f);
         const __m256 one = _mm256_set1_ps(1.f);
-        __m256 X, Y;
-        X = _mm256_load_ps(&x[i]);
+        __m256 X = _mm256_load_ps(&x[i]);
         X = _mm256_mul_ps(X, two);
-        Y = exp8_approx(X);
+        __m256 Y = exp8_approx(X);
         Y = _mm256_mul_ps(_mm256_sub_ps(Y, one), _mm256_rcp_ps(_mm256_add_ps(Y, one)));
         _mm256_store_ps(&y[i], Y);
     }
     for (; i < N; i++) {
-        float ex2;
-        ex2 = celt_exp(2*x[i]);
+        float ex2 = celt_exp(2*x[i]);
         y[i] = (ex2 - 1) / (ex2 + 1);
+    }
+}
+
+INLINE void vec_tanh_inplace(float * x, const int n) {
+    int i;
+    for (i = 0; i < n - 7; i += 8) {
+        const __m256 two = _mm256_set1_ps(2.f);
+        const __m256 one = _mm256_set1_ps(1.f);
+        __m256 X = _mm256_load_ps(&x[i]);
+        X = _mm256_mul_ps(X, two);
+        __m256 Y = exp8_approx(X);
+        Y = _mm256_mul_ps(_mm256_sub_ps(Y, one), _mm256_rcp_ps(_mm256_add_ps(Y, one)));
+        _mm256_store_ps(&x[i], Y);
+    }
+    for (; i < n; i++) {
+        float ex2 = celt_exp(2*x[i]);
+        x[i] = (ex2 - 1) / (ex2 + 1);
     }
 }
 
@@ -161,25 +144,30 @@ INLINE void vec_sigmoid(float * RESTRICT y, const float * RESTRICT x, const int 
     int i;
     for (i = 0; i < N - 7; i += 8) {
         const __m256 one = _mm256_set1_ps(1.f);
-        __m256 X, Y;
-        X = _mm256_load_ps(&x[i]);
-        Y = exp8_approx(X);
+        __m256 X = _mm256_load_ps(&x[i]);
+        __m256 Y = exp8_approx(X);
         Y = _mm256_mul_ps(Y, _mm256_rcp_ps(_mm256_add_ps(Y, one)));
         _mm256_store_ps(&y[i], Y);
     }
     for (; i < N; i++) {
-        float ex;
-        ex = celt_exp(x[i]);
+        float ex = celt_exp(x[i]);
         y[i] = ex / (ex + 1);
     }
 }
 
-INLINE void vec_tanh_inplace(float * x, const int n) {
-    vec_tanh(x, x, n);
-}
-
 INLINE void vec_sigmoid_inplace(float * x, const int n) {
-    vec_sigmoid(x, x, n);
+    int i;
+    for (i = 0; i < n - 7; i += 8) {
+        const __m256 one = _mm256_set1_ps(1.f);
+        __m256 X = _mm256_load_ps(&x[i]);
+        __m256 Y = exp8_approx(X);
+        Y = _mm256_mul_ps(Y, _mm256_rcp_ps(_mm256_add_ps(Y, one)));
+        _mm256_store_ps(&x[i], Y);
+    }
+    for (; i < n; i++) {
+        float ex = celt_exp(x[i]);
+        x[i] = ex / (ex + 1);
+    }
 }
 
 INLINE void vec_relu(float * RESTRICT y, const float * RESTRICT x, const int N) {
@@ -192,6 +180,16 @@ INLINE void vec_relu(float * RESTRICT y, const float * RESTRICT x, const int N) 
     for (; i < N; i++) y[i] = x[i] > 0.0f ? x[i] : 0.0f;
 }
 
+INLINE void vec_relu_inplace(float * x, const int n) {
+    int i;
+    __m256 zero = _mm256_setzero_ps();
+    for (i = 0; i < n - 7; i += 8) {
+        __m256 X = _mm256_load_ps(&x[i]);
+        _mm256_store_ps(&x[i], _mm256_max_ps(zero, X));
+    }
+    for (; i < n; i++) x[i] = x[i] > 0.0f ? x[i] : 0.0f;
+}
+
 INLINE void vec_abs(float * RESTRICT y, const float * RESTRICT x, const int N) {
     int i;
     __m256 mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fffffff));
@@ -201,6 +199,8 @@ INLINE void vec_abs(float * RESTRICT y, const float * RESTRICT x, const int N) {
     }
     for (; i < N; i++) y[i] = fabsf(x[i]);
 }
+
+/* ===== Inplace-only ops ===== */
 
 INLINE void vec_clamp_inplace(float * RESTRICT x, float lo, float hi, int N) {
     int i;
@@ -217,6 +217,8 @@ INLINE void vec_clamp_inplace(float * RESTRICT x, float lo, float hi, int N) {
     }
 }
 
+/* ===== Type conversion ===== */
+
 INLINE void vec_i32_to_f32(float * RESTRICT y, const int * RESTRICT x, int N) {
     int i;
     for (i = 0; i < N - 7; i += 8) {
@@ -225,6 +227,8 @@ INLINE void vec_i32_to_f32(float * RESTRICT y, const int * RESTRICT x, int N) {
     }
     for (; i < N; i++) y[i] = (float)x[i];
 }
+
+/* ===== Elementwise binary ops (non-inplace + inplace pair) ===== */
 
 /* y[i] = x[i] * scale - bias  (single FMA) */
 INLINE void vec_scale_sub(float * RESTRICT y, const float * RESTRICT x, float scale, float bias, int N) {
@@ -236,6 +240,88 @@ INLINE void vec_scale_sub(float * RESTRICT y, const float * RESTRICT x, float sc
         _mm256_store_ps(&y[i], _mm256_fmadd_ps(X, vs, vb));
     }
     for (; i < N; i++) y[i] = x[i] * scale - bias;
+}
+
+INLINE void vec_scale_sub_inplace(float * x, float scale, float bias, int n) {
+    int i;
+    __m256 vs = _mm256_set1_ps(scale);
+    __m256 vb = _mm256_set1_ps(-bias);
+    for (i = 0; i < n - 7; i += 8) {
+        __m256 X = _mm256_load_ps(&x[i]);
+        _mm256_store_ps(&x[i], _mm256_fmadd_ps(X, vs, vb));
+    }
+    for (; i < n; i++) x[i] = x[i] * scale - bias;
+}
+
+INLINE void vec_add(const float* RESTRICT a, const float* RESTRICT b, float* RESTRICT c, const int n) {
+    int i;
+    for (i = 0; i < n - 7; i += 8) {
+        __m256 va = _mm256_load_ps(&a[i]);
+        __m256 vb = _mm256_load_ps(&b[i]);
+        _mm256_store_ps(&c[i], _mm256_add_ps(va, vb));
+    }
+    for (; i < n; i++) c[i] = a[i] + b[i];
+}
+
+INLINE void vec_sub(const float* RESTRICT a, const float* RESTRICT b, float* RESTRICT c, const int n) {
+    int i;
+    for (i = 0; i < n - 7; i += 8) {
+        __m256 va = _mm256_load_ps(&a[i]);
+        __m256 vb = _mm256_load_ps(&b[i]);
+        _mm256_store_ps(&c[i], _mm256_sub_ps(va, vb));
+    }
+    for (; i < n; i++) c[i] = a[i] - b[i];
+}
+
+INLINE void vec_mul(const float* RESTRICT a, const float* RESTRICT b, float* RESTRICT c, const int n) {
+    int i;
+    for (i = 0; i < n - 7; i += 8) {
+        __m256 va = _mm256_load_ps(&a[i]);
+        __m256 vb = _mm256_load_ps(&b[i]);
+        _mm256_store_ps(&c[i], _mm256_mul_ps(va, vb));
+    }
+    for (; i < n; i++) c[i] = a[i] * b[i];
+}
+
+INLINE void vec_mul_inplace(const float* RESTRICT a, float* RESTRICT b, const int n) {
+    int i;
+    for (i = 0; i < n - 7; i += 8) {
+        __m256 va = _mm256_load_ps(&a[i]);
+        __m256 vb = _mm256_load_ps(&b[i]);
+        _mm256_store_ps(&b[i], _mm256_mul_ps(va, vb));
+    }
+    for (; i < n; i++) b[i] *= a[i];
+}
+
+INLINE void vec_mul_add(const float* RESTRICT a, const float* RESTRICT b, const float* RESTRICT c, float* RESTRICT y, const int n) {
+    int i;
+    for (i = 0; i < n - 7; i += 8) {
+        __m256 va = _mm256_load_ps(&a[i]);
+        __m256 vb = _mm256_load_ps(&b[i]);
+        __m256 vc = _mm256_load_ps(&c[i]);
+        _mm256_store_ps(&y[i], _mm256_fmadd_ps(va, vb, vc));
+    }
+    for (; i < n; i++) y[i] = a[i] * b[i] + c[i];
+}
+
+INLINE void vec_scale(const float* RESTRICT a, const float scale, float* RESTRICT c, const int n) {
+    int i;
+    __m256 vs = _mm256_set1_ps(scale);
+    for (i = 0; i < n - 7; i += 8) {
+        __m256 va = _mm256_load_ps(&a[i]);
+        _mm256_store_ps(&c[i], _mm256_mul_ps(va, vs));
+    }
+    for (; i < n; i++) c[i] = a[i] * scale;
+}
+
+INLINE void vec_scale_inplace(float * x, const float scale, const int n) {
+    int i;
+    __m256 vs = _mm256_set1_ps(scale);
+    for (i = 0; i < n - 7; i += 8) {
+        __m256 X = _mm256_load_ps(&x[i]);
+        _mm256_store_ps(&x[i], _mm256_mul_ps(X, vs));
+    }
+    for (; i < n; i++) x[i] *= scale;
 }
 
 /* y[i] = copysign(mag[i], sign_src[i]) */
@@ -278,57 +364,6 @@ INLINE void vec_affine(const float * RESTRICT x, float scale, const float * REST
     for (; i < N; i++) y[i] = x[i] * scale * gamma[i] + beta[i];
 }
 
-INLINE void vec_add(const float* RESTRICT a, const float* RESTRICT b, float* RESTRICT c, const int n) {
-    int i;
-    for (i = 0; i < n - 7; i += 8) {
-        __m256 va = _mm256_load_ps(&a[i]);
-        __m256 vb = _mm256_load_ps(&b[i]);
-        _mm256_store_ps(&c[i], _mm256_add_ps(va, vb));
-    }
-    for (; i < n; i++) c[i] = a[i] + b[i];
-}
-
-INLINE void vec_sub(const float* RESTRICT a, const float* RESTRICT b, float* RESTRICT c, const int n) {
-    int i;
-    for (i = 0; i < n - 7; i += 8) {
-        __m256 va = _mm256_load_ps(&a[i]);
-        __m256 vb = _mm256_load_ps(&b[i]);
-        _mm256_store_ps(&c[i], _mm256_sub_ps(va, vb));
-    }
-    for (; i < n; i++) c[i] = a[i] - b[i];
-}
-
-INLINE void vec_mul(const float* RESTRICT a, const float* RESTRICT b, float* RESTRICT c, const int n) {
-    int i;
-    for (i = 0; i < n - 7; i += 8) {
-        __m256 va = _mm256_load_ps(&a[i]);
-        __m256 vb = _mm256_load_ps(&b[i]);
-        _mm256_store_ps(&c[i], _mm256_mul_ps(va, vb));
-    }
-    for (; i < n; i++) c[i] = a[i] * b[i];
-}
-
-INLINE void vec_mul_add(const float* RESTRICT a, const float* RESTRICT b, const float* RESTRICT c, float* RESTRICT y, const int n) {
-    int i;
-    for (i = 0; i < n - 7; i += 8) {
-        __m256 va = _mm256_load_ps(&a[i]);
-        __m256 vb = _mm256_load_ps(&b[i]);
-        __m256 vc = _mm256_load_ps(&c[i]);
-        _mm256_store_ps(&y[i], _mm256_fmadd_ps(va, vb, vc));
-    }
-    for (; i < n; i++) y[i] = a[i] * b[i] + c[i];
-}
-
-INLINE void vec_scale(const float* RESTRICT a, const float scale, float* RESTRICT c, const int n) {
-    int i;
-    __m256 vs = _mm256_set1_ps(scale);
-    for (i = 0; i < n - 7; i += 8) {
-        __m256 va = _mm256_load_ps(&a[i]);
-        _mm256_store_ps(&c[i], _mm256_mul_ps(va, vs));
-    }
-    for (; i < n; i++) c[i] = a[i] * scale;
-}
-
 INLINE void vec_set(float* RESTRICT c, const float val, const int n) {
     int i;
     __m256 vs = _mm256_set1_ps(val);
@@ -336,6 +371,8 @@ INLINE void vec_set(float* RESTRICT c, const float val, const int n) {
         _mm256_store_ps(&c[i], vs);
     for (; i < n; i++) c[i] = val;
 }
+
+/* ===== Accumulation ops ===== */
 
 INLINE void vec_scaled_acc(const float* RESTRICT a, const float scale, float* RESTRICT c, const int n) {
     int i;
@@ -347,6 +384,29 @@ INLINE void vec_scaled_acc(const float* RESTRICT a, const float scale, float* RE
     }
     for (; i < n; i++) c[i] += scale * a[i];
 }
+
+INLINE void vec_mul_accum(const float* RESTRICT a, const float* RESTRICT b, float* RESTRICT c, const int n) {
+    int i;
+    for (i = 0; i < n - 7; i += 8) {
+        __m256 va = _mm256_load_ps(&a[i]);
+        __m256 vb = _mm256_load_ps(&b[i]);
+        __m256 vc = _mm256_load_ps(&c[i]);
+        _mm256_store_ps(&c[i], _mm256_fmadd_ps(va, vb, vc));
+    }
+    for (; i < n; i++) c[i] += a[i] * b[i];
+}
+
+INLINE void vec_accum(const float* RESTRICT a, float* RESTRICT c, const int n) {
+    int i;
+    for (i = 0; i < n - 7; i += 8) {
+        __m256 va = _mm256_load_ps(&a[i]);
+        __m256 vc = _mm256_load_ps(&c[i]);
+        _mm256_store_ps(&c[i], _mm256_add_ps(va, vc));
+    }
+    for (; i < n; i++) c[i] += a[i];
+}
+
+/* ===== Reduction ops ===== */
 
 INLINE float vec_sum(const float* RESTRICT a, const int n) {
     int i;
@@ -384,6 +444,57 @@ INLINE float vec_dot(const float* RESTRICT a, const float* RESTRICT b, const int
     for (; i < n; i++) result += a[i] * b[i];
     return result;
 }
+
+/* ===== Softmax (non-inplace + inplace pair) ===== */
+
+INLINE void softmax(float * RESTRICT y, const float * RESTRICT x, const int N) {
+    /* Find max for numerical stability: softmax(x) ≡ softmax(x - max) */
+    float max_val = x[0];
+    int i;
+    for (i = 1; i < N; i++)
+        if (x[i] > max_val) max_val = x[i];
+    /* y = exp(x - max), then normalize */
+    for (i = 0; i < N; i++)
+        y[i] = x[i] - max_val;
+    vec_exp_inplace(y, N);
+    float inv_sum = 1.0f / vec_sum(y, N);
+    vec_scale_inplace(y, inv_sum, N);
+}
+
+INLINE void softmax_inplace(float * x, const int n) {
+    int i;
+    /* Pass 0: find max for numerical stability */
+    float max_val = x[0];
+    for (i = 1; i < n; i++)
+        if (x[i] > max_val) max_val = x[i];
+
+    __m256 vsum = _mm256_setzero_ps();
+    float sum;
+    __m256 vmax = _mm256_set1_ps(max_val);
+    /* Pass 1: exp(x - max) + accumulate sum */
+    for (i = 0; i < n - 7; i += 8) {
+        __m256 X = _mm256_sub_ps(_mm256_load_ps(&x[i]), vmax);
+        __m256 Y = exp8_approx(X);
+        _mm256_store_ps(&x[i], Y);
+        vsum = _mm256_add_ps(vsum, Y);
+    }
+    /* Horizontal sum */
+    {
+        __m256 vhi = _mm256_permute2f128_ps(vsum, vsum, 1);
+        vsum = _mm256_add_ps(vsum, vhi);
+        vsum = _mm256_hadd_ps(vsum, vsum);
+        vsum = _mm256_hadd_ps(vsum, vsum);
+    }
+    sum = _mm256_cvtss_f32(vsum);
+    for (; i < n; i++) {
+        x[i] = celt_exp(x[i] - max_val);
+        sum += x[i];
+    }
+    /* Pass 2: normalize */
+    vec_scale_inplace(x, 1.0f / sum, n);
+}
+
+/* ===== Matrix-vector multiply ===== */
 
 INLINE void sgemv_accum16(float * RESTRICT out, const float * RESTRICT weights, const int rows, const int cols, const int col_stride, const float * RESTRICT x) {
    int i, j;
@@ -439,6 +550,8 @@ INLINE void sparse_sgemv_accum8x4(float * RESTRICT out, const float * RESTRICT w
    }
 }
 
+/* ===== Search ===== */
+
 /* Argmax: return index of maximum value in x[0..N-1] */
 INLINE int vec_argmax(const float * RESTRICT x, int N) {
     int i, best = 0;
@@ -456,13 +569,9 @@ INLINE int vec_argmax(const float * RESTRICT x, int N) {
         m = _mm_max_ps(m, _mm_movehl_ps(m, m));
         m = _mm_max_ss(m, _mm_shuffle_ps(m, m, 1));
         best_val = _mm_cvtss_f32(m);
-        /* find index of best_val */
+        /* find index of best_val (scan all elements once) */
         for (i = 0; i < N; i++) {
             if (x[i] == best_val) { best = i; break; }
-        }
-        /* check remaining elements */
-        for (i = (N & ~7) > 0 ? (N & ~7) : 0; i < N; i++) {
-            if (x[i] > best_val) { best_val = x[i]; best = i; }
         }
     } else {
         for (i = 1; i < N; i++) {

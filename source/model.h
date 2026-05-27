@@ -56,6 +56,11 @@ typedef struct MWDLPContext {
     /* PQMF subband output for one frame */
     float *x_mb_frame;      /* (NUM_BAND, REPEAT_FACTOR) mu-law encoded subband samples */
 
+    /* Look-ahead PQMF: buffer previous frame's PQMF output for overlap-save */
+    float *pqmf_prev_out;   /* (REPEAT_FACTOR * NUM_BAND,) previous frame PQMF raw output */
+    float *pqmf_prev_up_tail; /* (PQMF_TAPS/2 * PQMF_BANDS_PAD,) previous frame's upsampled tail */
+    int pqmf_has_prev;      /* whether we have a buffered previous frame */
+
     /* Whether streaming has been initialized (first frame warm-up done) */
     int streaming_initialized;
 

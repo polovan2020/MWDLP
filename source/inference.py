@@ -9,6 +9,7 @@ Usage:
 import ctypes
 import os
 import sys
+import time
 import argparse
 import numpy as np
 
@@ -73,8 +74,8 @@ class MWDLPInference:
         self.lib.mwdlp_reset.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_float)]
         self.lib.mwdlp_reset.restype = None
 
-        self.lib.mwdlp_version.argtypes = []
-        self.lib.mwdlp_version.restype = ctypes.c_char_p
+        self.lib.mwdlp_full_version.argtypes = []
+        self.lib.mwdlp_full_version.restype = ctypes.c_char_p
 
         self.lib.mwdlp_synthesize_frame.argtypes = [
             ctypes.c_void_p,
@@ -96,8 +97,8 @@ class MWDLPInference:
         if not self.ctx:
             raise RuntimeError("Failed to create MWDLP context")
 
-        version = self.lib.mwdlp_version()
-        print(f"MWDLP library version: {version.decode() if isinstance(version, bytes) else version}")
+        version = self.lib.mwdlp_full_version()
+        print(f"MWDLP version: {version.decode() if isinstance(version, bytes) else version}")
 
     def __del__(self):
         if hasattr(self, 'ctx') and self.ctx:
@@ -116,14 +117,19 @@ class MWDLPInference:
             ptr = None
         self.lib.mwdlp_reset(self.ctx, ptr)
 
-    def synthesize(self, mel, sampling_method=2):
+    def synthesize(self, mel, sampling_method=0, verbose=True):
         """
         Streaming synthesis from mel spectrogram.
+
+        Uses 1-frame look-ahead PQMF for exact batch equivalence.
+        Each frame may return 0 or SAMPLES_PER_FRAME audio samples.
+        The final buffered frame is output during flush.
 
         Args:
             mel: numpy array of shape (feat_frames, 80), raw mel features
                  (NOT yet gain/bias normalized - the C library handles that).
             sampling_method: 0=max, 1=gumbel, 2=mix (default)
+            verbose: if True, print RTF and first-frame latency
 
         Returns:
             numpy array of float32 audio samples.
@@ -138,38 +144,62 @@ class MWDLPInference:
         # Reset with first frame as init_frame for replicate padding
         self.reset(init_frame=mel[0])
 
-        # Allocate output buffers
-        frame_output = np.zeros(self.SAMPLES_PER_FRAME, dtype=np.float32)
-        flush_output = np.zeros(self.SAMPLES_PER_FRAME * self.FEAT_INSPECTIVE_FUTURE, dtype=np.float32)
-        audio_chunks = []
+        # Allocate output buffer
+        # With 1-frame PQMF look-ahead: total output frames =
+        #   (feat_frames - 1 warm-up) + FEAT_INSPECTIVE_FUTURE + 1 (flushed buffer)
+        num_output_frames = max(0, feat_frames - 1) + self.FEAT_INSPECTIVE_FUTURE + 1
+        total_audio_samples = num_output_frames * self.SAMPLES_PER_FRAME
+        audio = np.zeros(total_audio_samples, dtype=np.float32)
 
+        # Allocate per-frame output buffer
+        frame_output = np.zeros(self.SAMPLES_PER_FRAME, dtype=np.float32)
         frame_out_ptr = frame_output.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
-        flush_out_ptr = flush_output.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
+
+        offset = 0
+        first_frame_latency = None
+        t_start = time.perf_counter()
 
         # Process each mel frame
         for i in range(feat_frames):
             mel_ptr = mel[i].ctypes.data_as(ctypes.POINTER(ctypes.c_float))
+            t_frame = time.perf_counter()
             n = self.lib.mwdlp_synthesize_frame(self.ctx, mel_ptr, frame_out_ptr, sampling_method)
+            if first_frame_latency is None and n > 0:
+                first_frame_latency = time.perf_counter() - t_frame
             if n > 0:
-                audio_chunks.append(frame_output[:n].copy())
+                end = min(offset + n, total_audio_samples)
+                audio[offset:end] = frame_output[:end - offset]
+                offset = end
 
-        # Flush remaining output
+        # Flush: process remaining tail frames + emit last PQMF buffer
+        flush_output = np.zeros((self.FEAT_INSPECTIVE_FUTURE + 1) * self.SAMPLES_PER_FRAME, dtype=np.float32)
+        flush_out_ptr = flush_output.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
         n = self.lib.mwdlp_flush(self.ctx, flush_out_ptr, sampling_method)
         if n > 0:
-            audio_chunks.append(flush_output[:n].copy())
+            end = min(offset + n, total_audio_samples)
+            audio[offset:end] = flush_output[:end - offset]
+            offset = end
 
-        if not audio_chunks:
-            return np.zeros(0, dtype=np.float32)
+        t_total = time.perf_counter() - t_start
+        audio_duration = offset / 24000.0  # 24 kHz sample rate
 
-        return np.concatenate(audio_chunks)
+        if verbose:
+            rtf = t_total / audio_duration if audio_duration > 0 else float('inf')
+            print(f"RTF: {rtf:.4f} ({t_total:.3f}s compute / {audio_duration:.3f}s audio)")
+            if first_frame_latency is not None:
+                audio_ms = self.SAMPLES_PER_FRAME / 24000.0 * 1000
+                print(f"First-frame latency: {first_frame_latency*1000:.2f} ms "
+                      f"(audio chunk {audio_ms:.1f} ms, ratio {first_frame_latency/audio_ms*1000:.1f}‰)")
+
+        return audio[:offset].copy()
 
 
 def main():
     parser = argparse.ArgumentParser(description="MWDLP C streaming inference")
     parser.add_argument("--mel", required=True, help="Path to mel spectrogram .npy file")
     parser.add_argument("--output", default="output.wav", help="Output WAV file path")
-    parser.add_argument("--sampling", type=int, default=2, choices=[0, 1, 2],
-                        help="Sampling method: 0=max, 1=gumbel, 2=mix")
+    parser.add_argument("--sampling", type=int, default=2, choices=[0, 1, 2, 3],
+                        help="Sampling method: 0=mix, 1=max, 2=gumbel, 3=softmax")
     parser.add_argument("--lib", default=None, help="Path to mwdlp shared library")
     args = parser.parse_args()
 
@@ -178,7 +208,6 @@ def main():
 
     engine = MWDLPInference(lib_path=args.lib)
     audio = engine.synthesize(mel, sampling_method=args.sampling)
-    print(f"Generated {len(audio)} audio samples ({len(audio)/24000:.2f}s)")
 
     try:
         import soundfile as sf
