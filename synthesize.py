@@ -21,7 +21,7 @@ class MWDLPInterface(object):
         self.device = torch.device('cpu')
         
         # setup model
-        state_dict = torch.load(ckpt_path)
+        state_dict = torch.load(ckpt_path, map_location=self.device)
         model_type = state_dict["model_type"]
         model_params = state_dict["model_params"]
         model = getattr(networks, model_type)(**model_params)
