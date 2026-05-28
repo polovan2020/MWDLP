@@ -48,14 +48,14 @@ The `source/` directory contains an optimized C streaming inference library with
 cd source
 mkdir build && cd build
 cmake ..
-cmake --build . --config Release    # Windows (MSVC)
+cmake --build . --config Release    # Visual Studio generator
 cmake --build .                      # Linux / macOS
 ```
 
 ### Export Weights
 
 ```bash
-python source/extract_weights.py --checkpoint output/checkpoint.pth
+python source/extract_weights.py output/checkpoint.pth source/
 ```
 
 This generates `source/nnet_data.c`, `source/nnet_data.h`, and `source/model_config.h`.
@@ -95,6 +95,18 @@ mwdlp_free(ctx);
 ```
 
 See [source/README.md](source/README.md) for full API documentation.
+
+## Demo
+
+The `demo/` directory contains synthesis examples for different sampling methods:
+
+| File | Description |
+|---|---|
+| `XXXX.npy` | Input mel spectrogram |
+| `XXXX.wav` | Ground truth audio |
+| `XXXX_gen-sampling0.wav` | Mix: coarse=softmax(τ=0.5), fine=gumbel |
+| `XXXX_gen-sampling2.wav` | Gumbel sampling |
+| `XXXX_gen-sampling3.wav` | Softmax: coarse(τ=0.5), fine(τ=0.7) |
 
 ## References
 

@@ -313,7 +313,7 @@ static void process_one_sample(
         } else if (sampling_method == 2) {
             x_c_cur[b] = gumbel_sampling(band_out, QH);
         } else {
-            x_c_cur[b] = softmax_sampling(band_out, QH, 0.7f, 0.002f);
+            x_c_cur[b] = softmax_sampling(band_out, QH, 0.5f, 0.002f);
         }
     }
 

@@ -46,7 +46,7 @@ mel (80) → feat_in (80)
 ```bash
 mkdir build && cd build
 cmake ..
-cmake --build . --config Release    # MSVC
+cmake --build . --config Release    # Visual Studio generator
 cmake --build .                      # Makefile / Ninja
 ```
 
@@ -72,7 +72,7 @@ cmake --build .                      # Makefile / Ninja
 The weight data (`nnet_data.c` / `nnet_data.h`) and model config (`model_config.h`) are auto-generated from a trained PyTorch checkpoint:
 
 ```bash
-python extract_weights.py --checkpoint <path/to/checkpoint.pth>
+python extract_weights.py <path/to/checkpoint.pth> .
 ```
 
 This also generates the mel normalization parameters (`mel_gain`, `mel_bias`).
@@ -105,10 +105,10 @@ int n = mwdlp_flush(ctx, output, sampling_method);
 
 | Value | Name | Description |
 |---|---|---|
-| 0 | Mix | Coarse=softmax, Fine=gumbel |
+| 0 | Mix | Coarse=softmax(τ=0.5), Fine=gumbel |
 | 1 | Max | Argmax (deterministic) |
 | 2 | Gumbel | Gumbel-max (stochastic) |
-| 3 | Softmax | Temperature-scaled softmax (τ=0.7) |
+| 3 | Softmax | Coarse=softmax(τ=0.5), Fine=softmax(τ=0.7) |
 
 ### Version
 
@@ -154,6 +154,18 @@ source/
 ├── git_version.h.in     # Git version template (CMake configured)
 └── README.md            # This file
 ```
+
+## Demo
+
+The `demo/` directory (at project root) contains synthesis examples for different sampling methods:
+
+| File | Description |
+|---|---|
+| `XXXX.npy` | Input mel spectrogram |
+| `XXXX.wav` | Ground truth audio |
+| `XXXX_gen-sampling0.wav` | Mix: coarse=softmax(τ=0.5), fine=gumbel |
+| `XXXX_gen-sampling2.wav` | Gumbel sampling |
+| `XXXX_gen-sampling3.wav` | Softmax: coarse(τ=0.5), fine(τ=0.7) |
 
 ## Performance
 
